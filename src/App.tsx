@@ -13,8 +13,8 @@ type BookingResponse = { message?: string; error?: string };
 
 const imageBase = "https://regalempireluxuryhotel.com/wp-content/uploads";
 const fallbackRooms: Room[] = [
-  { id: "10000000-0000-4000-8000-000000000001", name: "Classic Room", priceNaira: 40_000, maxGuests: 2, sizeSqft: 456, imageUrl: `${imageBase}/2023/05/IMG_1535-768x576.webp`, description: "Comfortable, practical, and budget-friendly, with all the essentials for a relaxing stay." },
-  { id: "10000000-0000-4000-8000-000000000002", name: "Standard Room", priceNaira: 60_000, maxGuests: 2, sizeSqft: 456, imageUrl: `${imageBase}/2023/05/IMG_1509-1-scaled.webp`, description: "Thoughtful modern comforts, cozy bedding, and a little more room to settle in." },
+  { id: "10000000-0000-4000-8000-000000000001", name: "Classic Room", priceNaira: 40_000, maxGuests: 2, sizeSqft: 456, imageUrl: `${imageBase}/2026/05/IMG_1736-1200x900.webp`, description: "Comfortable, practical, and budget-friendly, with all the essentials for a relaxing stay." },
+  { id: "10000000-0000-4000-8000-000000000002", name: "Standard Room", priceNaira: 60_000, maxGuests: 2, sizeSqft: 456, imageUrl: `${imageBase}/2023/05/IMG_1509-1200x900.webp`, description: "Thoughtful modern comforts, cozy bedding, and a little more room to settle in." },
   { id: "10000000-0000-4000-8000-000000000003", name: "Deluxe Executive", priceNaira: 120_000, maxGuests: 3, sizeSqft: 560, imageUrl: `${imageBase}/2023/05/IMG_3262-1-scaled.webp`, description: "Generous space, refined finishes, and a comfortable place to work or unwind." },
   { id: "10000000-0000-4000-8000-000000000004", name: "Diplomatic Suite", priceNaira: 150_000, maxGuests: 3, sizeSqft: 1162, imageUrl: `${imageBase}/2023/05/IMG_1535-scaled.webp`, description: "A spacious apartment-style retreat with separate sitting and entertainment areas." },
 ];
@@ -24,6 +24,7 @@ const roomFeatures: Record<string, string[]> = {
   "Deluxe Executive": ["560 ft²", "3 Guests", "1 Bed", "1 Bathroom", "Dedicated WIFI", "Air Conditioning"],
   "Diplomatic Suite": ["1162 ft²", "3 Guests", "1 Bed", "2 Bathrooms", "Free WIFI", "Air Conditioning"],
 };
+const roomFeatureIcon = (feature: string) => feature.includes("ft²") ? "↗" : /guest/i.test(feature) ? "♙" : /bed/i.test(feature) ? "▰" : /bath/i.test(feature) ? "◒" : /wifi/i.test(feature) ? "⌁" : "❄";
 const facilities = [
   { name: "Our Prestine Lobby", heading: "A Grand Welcome Awaits", text: "Step into a beautifully designed lobby where timeless elegance meets modern hospitality. From seamless check-ins to personalized concierge assistance, our welcoming reception area creates a memorable first impression and ensures every guest feels at home from the moment they arrive.", image: `${imageBase}/2026/07/Lobby-e1783618203973-780x644.webp` },
   { name: "Lounge", heading: "Elegant Lounge Experience", text: "Relax in a warm and sophisticated setting designed for both leisure and informal meetings. Whether you’re enjoying a freshly brewed coffee, meeting friends, or simply unwinding after a busy day, our stylish lounge offers the perfect atmosphere with exceptional service and refined comfort.", image: `${imageBase}/2026/07/Screenshot-2026-07-09-at-5.35.06-PM-scaled-e1783615085706-780x440.png` },
@@ -42,6 +43,10 @@ const amenities = [
   ["✧", "Photography & Events", "Facility access for birthdays, weddings, anniversaries, and photoshoots."],
   ["♨", "Room Services", "Meals and drinks delivered to your door, whenever you need them."],
 ];
+const testimonials = [
+  { name: "Oliver", location: "Dubai", text: "From the moment we arrived, we felt like royalty. The attention to detail, the warmth of the staff, and the sheer elegance of the rooms exceeded every expectation. Regal Empire truly lives up to its name." },
+  { name: "Freda", location: "Kenya", text: "Exceptional service. The spa alone is worth the trip. Our suite was immaculate and the in-room dining was extraordinary. This is what luxury truly looks like — refined, personal, and effortless." },
+];
 const attractions = [
   { category: "Nature & Adventure", name: "Ososo Hills", text: "Breathtaking rock formations and cool highland climate in Akoko-Edo. Ideal for hiking, rock climbing, and panoramic photography.", image: `${imageBase}/2026/07/2-2.webp` },
   { category: "Eco Tourism", name: "Okomu National Park", text: "Edo’s premier eco-tourism destination, home to rare wildlife, forest trails, boat rides, and birdwatching in a pristine rainforest.", image: `${imageBase}/2026/07/1-3-600x900.webp` },
@@ -53,13 +58,18 @@ const shiftDate = (date: Date, days: number) => { const next = new Date(date); n
 
 function App() {
   const [rooms, setRooms] = useState(fallbackRooms);
+  const [roomSlide, setRoomSlide] = useState(0);
+  const [roomVideoOpen, setRoomVideoOpen] = useState(false);
+  const [activeTestimonial, setActiveTestimonial] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [showBackToTop, setShowBackToTop] = useState(false);
   const [checkIn, setCheckIn] = useState(() => toDateValue(new Date()));
   const [checkOut, setCheckOut] = useState(() => toDateValue(shiftDate(new Date(), 1)));
   const [activeDateField, setActiveDateField] = useState<"checkIn" | "checkOut" | null>(null);
   const [calendarMonth, setCalendarMonth] = useState(() => { const today = new Date(); return new Date(today.getFullYear(), today.getMonth(), 1); });
   const availabilityRef = useRef<HTMLFormElement>(null);
+  const facilityListRef = useRef<HTMLDivElement>(null);
   const [guestCount, setGuestCount] = useState("1");
   const [guestChildren, setGuestChildren] = useState(0);
   const guestPickerRef = useRef<HTMLDetailsElement>(null);
@@ -67,6 +77,9 @@ function App() {
   const [activeRoom, setActiveRoom] = useState<Room | null>(null);
   const [bookingMessage, setBookingMessage] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const activeCarouselRoom = rooms[roomSlide % rooms.length] ?? fallbackRooms[0];
+  const previousCarouselRoom = rooms[(roomSlide - 1 + rooms.length) % rooms.length] ?? fallbackRooms[0];
+  const nextCarouselRoom = rooms[(roomSlide + 1) % rooms.length] ?? fallbackRooms[0];
 
   useEffect(() => {
     fetch("/api/rooms").then(async (res) => {
@@ -77,8 +90,32 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const updateHeader = () => setScrolled(window.scrollY > 120);
+    const list = facilityListRef.current;
+    if (!list) return;
+    const rows = Array.from(list.querySelectorAll<HTMLElement>(".facility-row"));
+    if (!("IntersectionObserver" in window)) {
+      rows.forEach((row) => row.classList.add("is-visible"));
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          entry.target.classList.add("is-visible");
+          observer.unobserve(entry.target);
+        }
+      });
+    }, { threshold: 0.18, rootMargin: "0px 0px -5% 0px" });
+    rows.forEach((row) => observer.observe(row));
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const updateHeader = () => {
+      setScrolled(window.scrollY > 120);
+      setShowBackToTop(window.scrollY > 420);
+    };
     window.addEventListener("scroll", updateHeader, { passive: true });
+    updateHeader();
     return () => window.removeEventListener("scroll", updateHeader);
   }, []);
 
@@ -90,6 +127,13 @@ function App() {
     document.addEventListener("keydown", closeOnEscape);
     return () => document.removeEventListener("keydown", closeOnEscape);
   }, [menuOpen]);
+
+  useEffect(() => {
+    if (!roomVideoOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") setRoomVideoOpen(false); };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [roomVideoOpen]);
 
   useEffect(() => {
     if (!activeDateField) return;
@@ -261,22 +305,55 @@ function App() {
         <div className="story-copy"><p className="section-kicker">EXPERIENCE REGAL EMPIRE</p><h2>A Sanctuary of<br /><em>Bespoke Luxury</em></h2><p>Regal Empire Luxury Hotel is not just a place to stay, it is an experience crafted for the discerning traveler. We blend world-class amenities with the genuine warmth of indigenous hospitality, ensuring that every moment of your visit is memorable, relaxing, and truly exceptional.</p><p>From the moment you arrive, you will be enveloped in an atmosphere of elegance, attentiveness, and refined luxury, the kind you expect from a five-star property, delivered with an authentic Nigerian soul.</p><a className="gold-link" href="#facilities">Discover Our Story <span>↗</span></a></div>
       </section>
 
-      <section className="rooms-section patterned" id="rooms"><div className="section-title"><p className="section-kicker">VIEW OUR EXQUISITE ROOMS</p><h2>A Room Designed for Every Desire</h2></div>{availabilityMessage && <p className="availability-note" role="status">{availabilityMessage}</p>}<div className="room-grid">{rooms.map((room, index) => <article className="room-card" key={room.id}><div className="room-photo"><img src={room.imageUrl} alt={room.name} loading="lazy" /><span className="room-number">0{index + 1}</span></div><div className="room-card-body"><p className="room-price">₦{Number(room.priceNaira).toLocaleString("en-NG")} <small>/Night</small></p><h3>{room.name}</h3><ul className="room-facts">{(roomFeatures[room.name] ?? [`${room.sizeSqft} ft²`, `${room.maxGuests} Guests`, "Free WIFI", "Air Conditioning"]).map((feature) => <li key={feature}>{feature}</li>)}</ul><button className="room-book" onClick={() => { setActiveRoom(room); setBookingMessage(""); }}>View Room <span>↗</span></button></div></article>)}</div></section>
+      <section className="room-film-section" aria-label="Discover Regal Empire rooms" style={{ backgroundImage: `linear-gradient(0deg,rgba(5,5,5,.42),rgba(5,5,5,.42)),url(${imageBase}/2026/05/OFI0807-scaled.webp)` }}>
+        <button className="room-film-play" type="button" aria-label="Play the Regal Empire room video" onClick={() => setRoomVideoOpen(true)}>
+          <svg viewBox="0 0 64 72" aria-hidden="true"><path d="M3.1 1.45 61.7 36.86 1.7 69.85 3.1 1.45Z" /></svg>
+        </button>
+      </section>
+      <section className="rooms-section patterned" id="rooms">
+        <div className="section-title"><p className="section-kicker">VIEW OUR EXQUISITE ROOMS</p><h2>A Room Designed for Every Desire</h2></div>
+        {availabilityMessage && <p className="availability-note" role="status">{availabilityMessage}</p>}
+        {activeCarouselRoom && <div className="room-carousel" aria-roledescription="carousel" aria-label="Hotel rooms">
+          <div className="room-carousel-stage">
+            <button className="room-peek room-peek-prev" type="button" aria-label={`Show ${previousCarouselRoom.name}`} onClick={() => setRoomSlide((slide) => (slide - 1 + rooms.length) % rooms.length)}><img src={previousCarouselRoom.imageUrl} alt="" loading="lazy" /><span className="room-peek-label"><b>{previousCarouselRoom.name}</b><small>₦{Number(previousCarouselRoom.priceNaira).toLocaleString("en-NG")} / Night</small></span></button>
+            <div className="room-center-image" key={activeCarouselRoom.id}><img src={activeCarouselRoom.imageUrl} alt={`${activeCarouselRoom.name} at Regal Empire Luxury Hotel`} loading="lazy" /><span className="room-price"><b>₦{Number(activeCarouselRoom.priceNaira).toLocaleString("en-NG")}</b><small>/ Night</small></span></div>
+            <button className="room-peek room-peek-next" type="button" aria-label={`Show ${nextCarouselRoom.name}`} onClick={() => setRoomSlide((slide) => (slide + 1) % rooms.length)}><img src={nextCarouselRoom.imageUrl} alt="" loading="lazy" /><span className="room-peek-label"><b>{nextCarouselRoom.name}</b><small>₦{Number(nextCarouselRoom.priceNaira).toLocaleString("en-NG")} / Night</small></span></button>
+            <button className="room-carousel-arrow room-carousel-prev" type="button" aria-label="Previous room" onClick={() => setRoomSlide((slide) => (slide - 1 + rooms.length) % rooms.length)}>‹</button>
+            <button className="room-carousel-arrow room-carousel-next" type="button" aria-label="Next room" onClick={() => setRoomSlide((slide) => (slide + 1) % rooms.length)}>›</button>
+          </div>
+          <div className="room-card-body room-current-details" aria-live="polite"><p className="room-card-kicker">DESIGNED FOR COMFORT &amp; CONVENIENCE</p><h3>{activeCarouselRoom.name}</h3><p className="room-description">{activeCarouselRoom.description}</p>
+            <ul className="room-facts">{(roomFeatures[activeCarouselRoom.name] ?? [`${activeCarouselRoom.sizeSqft} ft²`, `${activeCarouselRoom.maxGuests} Guests`, "1 Bed", "Free WIFI", "Air Conditioning"]).map((feature) => <li key={feature}><span className="room-fact-icon" aria-hidden="true">{roomFeatureIcon(feature)}</span>{feature}</li>)}</ul>
+            <button className="room-book" onClick={() => { setActiveRoom(activeCarouselRoom); setBookingMessage(""); }}>Discover This Room <span>↗</span></button>
+          </div>
+        </div>}
+      </section>
 
-      <section className="dining-section" id="dining"><div className="dining-photo"><img src={`${imageBase}/2026/05/OFI0591-scaled.webp`} alt="Dining at Regal Empire" loading="lazy" /><img className="dining-detail" src={`${imageBase}/2026/05/OFI0577-scaled.webp`} alt="The NewYorker by Regal" loading="lazy" /></div><div className="dining-copy"><p className="section-kicker">BON APPÉTIT AT REGAL EMPIRE</p><h2>A Culinary Journey<br /><em>Fit for Royalty</em></h2><p>Our master chefs craft exceptional dishes that celebrate international cuisine alongside the rich flavors of local indigenous traditions. Enjoy elegant dining, handcrafted cocktails at Newyorker by Regal, our poolside bar, or the comfort of private in-suite dining. Seasonal menus. Signature cocktails. Unforgettable dining experiences.</p><a className="gold-link" href="mailto:info@regalempire.org?subject=Restaurant%20menu">Explore Menu <span>↗</span></a></div></section>
+      <section className="dining-section" id="dining"><div className="dining-photo"><img src={`${imageBase}/2026/05/OFI0591-scaled.webp`} alt="Dining at Regal Empire" loading="lazy" /><img src={`${imageBase}/2026/05/OFI0577-scaled.webp`} alt="The NewYorker by Regal" loading="lazy" /></div><div className="dining-copy"><p className="section-kicker">BON APPÉTIT AT REGAL EMPIRE</p><h2>A Culinary Journey<br /><em>Fit for Royalty</em></h2><p>Our master chefs craft exceptional dishes that celebrate international cuisine alongside the rich flavors of local indigenous traditions. Enjoy elegant dining, handcrafted cocktails at Newyorker by Regal, our poolside bar, or the comfort of private in-suite dining. Seasonal menus. Signature cocktails. Unforgettable dining experiences.</p><a className="gold-link" href="mailto:info@regalempire.org?subject=Restaurant%20menu">Explore Menu <span>↗</span></a><img className="dining-detail" src={`${imageBase}/2026/05/OFI0584-scaled.webp`} alt="A closer view of the restaurant at Regal Empire" loading="lazy" /></div></section>
 
-      <section className="facilities-section" id="facilities"><div className="facilities-heading"><p className="section-kicker">INTRODUCING OUR WORLD-CLASS FACILITIES</p><h2>Every Comfort. Every Indulgence.<br /><em>Flawlessly Delivered.</em></h2></div><div className="facility-list">{facilities.map((facility, index) => <article className={`facility-row ${index % 2 ? "reverse" : ""}`} key={facility.name}><div className="facility-photo"><img src={facility.image} alt={facility.name} loading="lazy" /></div><div className="facility-copy"><p className="section-kicker">0{index + 1} / REGAL EMPIRE</p><h3>{facility.name}</h3><h4>{facility.heading}</h4><p>{facility.text}</p><a href="#booking" className="gold-link">Discover More <span>↗</span></a></div></article>)}</div></section>
+      <section className="facilities-section" id="facilities"><div className="facilities-heading"><p className="section-kicker">INTRODUCING OUR WORLD-CLASS FACILITIES</p><h2>Every Comfort. Every Indulgence. <em>Flawlessly Delivered.</em></h2></div><div className="facility-list" ref={facilityListRef}>{facilities.map((facility, index) => <article className={`facility-row ${index % 2 ? "reverse" : ""}`} key={facility.name}><div className="facility-photo"><img src={facility.image} alt={facility.name} loading="lazy" /></div><div className="facility-copy"><p className="section-kicker">{facility.name}</p><h3>{facility.heading}</h3><p>{facility.text}</p><a href="#booking" className="gold-link">Discover More <span>↗</span></a></div></article>)}</div></section>
 
       <section className="amenities-section patterned" id="amenities"><div className="section-title"><p className="section-kicker">EXPLORE OUR HOTEL AMENITIES</p><h2>We strive to provide our guests with<br /><em>luxury, comfort & tailor-made service.</em></h2></div><div className="amenity-grid">{amenities.map(([icon, title, text]) => <article className="amenity-card" key={title}><span>{icon}</span><h3>{title}</h3><p>{text}</p></article>)}</div></section>
 
-      <section className="reviews-section" aria-label="Guest reviews"><p className="section-kicker">A FEW KIND WORDS</p><h2>Rated <em>5 out of 5</em></h2><div className="review-grid"><blockquote><div className="stars">★★★★★</div><p>“From the moment we arrived, we felt like royalty. The attention to detail, the warmth of the staff, and the sheer elegance of the rooms exceeded every expectation. Regal Empire truly lives up to its name.”</p><cite>OLIVER <span>— DUBAI</span></cite></blockquote><blockquote><div className="stars">★★★★★</div><p>“Exceptional service. The spa alone is worth the trip. Our suite was immaculate and the in-room dining was extraordinary. This is what luxury truly looks like — refined, personal, and effortless.”</p><cite>FREDA <span>— KENYA</span></cite></blockquote></div></section>
+      <section className="reviews-section" aria-label="Hotel video and guest testimonials"><div className="review-feature"><div className="review-video"><iframe src="https://www.youtube-nocookie.com/embed/gA9GlboORfQ?rel=0&playsinline=1" title="Hotel Reviews — Regal Empire Luxury Hotel" loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerPolicy="strict-origin-when-cross-origin" allowFullScreen /></div><div className="review-quote-panel"><div className="stars" aria-label="Rated 5 out of 5">★★★★★</div><blockquote key={activeTestimonial} className="review-quote"><p>“{testimonials[activeTestimonial].text}”</p><cite>{testimonials[activeTestimonial].name}<span> — {testimonials[activeTestimonial].location}</span></cite></blockquote><div className="review-dots" aria-label="Choose a guest testimonial">{testimonials.map((testimonial, index) => <button key={testimonial.name} type="button" aria-label={`Show ${testimonial.name}'s testimonial`} aria-pressed={activeTestimonial === index} onClick={() => setActiveTestimonial(index)} />)}</div></div></div></section>
 
       <section className="tour-section patterned" id="gallery"><div className="section-title"><p className="section-kicker">RESORTS AND TOURS</p><h2>Tourist Attractions in Our Land</h2><p>You are in a city where people are never bored. Immerse yourself in local art exhibitions, neighbourhood events, seasonal activities and numerous parks.</p></div><div className="tour-grid">{attractions.map((place) => <article className="tour-card" key={place.name}><img src={place.image} alt={place.name} loading="lazy" /><div><p className="section-kicker">{place.category}</p><h3>{place.name}</h3><p>{place.text}</p></div></article>)}</div></section>
     </main>
 
     <footer className="site-footer" id="contact"><div className="footer-grid"><div className="footer-about"><img src={logo} alt="Regal Empire Luxury Hotel" /><h2>Regal Empire Luxury Hotel</h2><p>Regal Empire Luxury Hotel is a premier luxury destination located at KM 132 Auchi-Okene Expressway, Auchi, Edo State, Nigeria. We blend world-class hospitality with authentic indigenous warmth, offering bespoke suites, fine dining, wellness, and curated Edo State experiences.</p></div><div><h3>Reach Out</h3><a href="mailto:info@regalempire.org">info@regalempire.org</a><a href="tel:+2348163529281">+234 816 352 9281</a><a href="tel:+2347050257165">+234 705 025 7165</a><a href="https://maps.app.goo.gl/T3n7FaqAQtq2rFog9" target="_blank" rel="noreferrer">Get Directions ↗</a></div><div><h3>Quick Links</h3><a href="#home">Home</a><a href="#rooms">Rooms</a><a href="#facilities">Facilities</a><a href="#story">About Us</a><a href="#dining">Our Restaurant</a></div><div><h3>Stay Connected</h3><a href="https://facebook.com/RegalEmpireLuxuryHotel" target="_blank" rel="noreferrer">Facebook ↗</a><a href="https://instagram.com/regalempireluxuryhotel/" target="_blank" rel="noreferrer">Instagram ↗</a><a href="https://tiktok.com/@regalempireluxuryhotel._" target="_blank" rel="noreferrer">TikTok ↗</a></div></div><div className="footer-bottom"><span>© 2026 Regal Empire Luxury Hotel. All Rights Reserved.</span><div><a href="https://regalempireluxuryhotel.com/privacy-policy/">Privacy Policy</a><a href="https://regalempireluxuryhotel.com/cancellation-policy/">Cancellation Policy</a><a href="https://regalempireluxuryhotel.com/terms-and-conditions/">Terms & Conditions</a><a href="https://regalempireluxuryhotel.com/refund_policy/">Refund Policy</a></div></div></footer>
 
+    {roomVideoOpen && <div className="room-video-modal" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setRoomVideoOpen(false); }}><section className="room-video-dialog" role="dialog" aria-modal="true" aria-label="Regal Empire room video"><button type="button" className="room-video-close" onClick={() => setRoomVideoOpen(false)} aria-label="Close room video">×</button><iframe src="https://www.youtube-nocookie.com/embed/zC2_OU5JeTM?autoplay=1&playsinline=1" title="Regal Empire Luxury Hotel room video" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" referrerPolicy="strict-origin-when-cross-origin" allowFullScreen /></section></div>}
     {activeRoom && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setActiveRoom(null); }}><section className="booking-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><button className="modal-close" onClick={() => setActiveRoom(null)} aria-label="Close booking form">×</button><p className="section-kicker">RESERVE YOUR STAY</p><h2 id="modal-title">{activeRoom.name}</h2><p className="modal-price">₦{Number(activeRoom.priceNaira).toLocaleString("en-NG")} / Night</p><form onSubmit={submitBooking}><label>Full name<input name="guestName" autoComplete="name" required /></label><label>Email address<input name="email" type="email" autoComplete="email" required /></label><label>Phone number<input name="phone" type="tel" autoComplete="tel" required /></label><div className="modal-dates"><label>Check In<input type="date" value={checkIn} onChange={(e) => setCheckIn(e.target.value)} required /></label><label>Check Out<input type="date" value={checkOut} onChange={(e) => setCheckOut(e.target.value)} required /></label></div><label>Guests<select value={guestCount} onChange={(e) => setGuestCount(e.target.value)}><option value="1">1 Adult</option><option value="2">2 Adults</option><option value="3">3 Guests</option></select></label><button className="modal-submit" disabled={submitting}>{submitting ? "Sending…" : "Book Your Stay Now"}</button>{bookingMessage && <p className="modal-message" role="status">{bookingMessage}</p>}</form></section></div>}
+    <nav className="floating-socials" aria-label="Connect with Regal Empire">
+      <a className="floating-social instagram" href="https://instagram.com/regalempireluxuryhotel/" target="_blank" rel="noreferrer" aria-label="Visit Regal Empire on Instagram">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.2" y="3.2" width="17.6" height="17.6" rx="5" /><circle cx="12" cy="12" r="4" /><circle className="instagram-dot" cx="17.7" cy="6.7" r="1" /></svg>
+      </a>
+      <a className="floating-social whatsapp" href="https://wa.me/2348163529281" target="_blank" rel="noreferrer" aria-label="Chat with Regal Empire on WhatsApp">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 11.7a8.2 8.2 0 0 1-12.1 7.2L3.4 20l1.2-4.5a8.2 8.2 0 1 1 15.6-3.8Z" /><path d="M9 8.3c.2-.4.4-.4.7-.4h.5c.2 0 .3.1.4.4l.7 1.7c.1.2 0 .4-.1.6l-.5.6c-.2.2-.2.4-.1.6.4.8 1.1 1.4 1.9 1.9.2.1.4.1.6-.1l.7-.8c.2-.2.3-.2.6-.1l1.7.8c.2.1.3.2.3.4 0 .3-.2 1-.7 1.4-.5.5-1.2.7-1.8.6-1-.1-2.3-.7-3.5-1.7-1-.9-1.8-2-2-2.7-.3-.9-.1-1.7.3-2.3Z" /></svg>
+      </a>
+    </nav>
+    <button className={`back-to-top${showBackToTop ? " is-visible" : ""}`} type="button" aria-label="Back to top" tabIndex={showBackToTop ? 0 : -1} onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" /></svg>
+    </button>
   </>;
 }
 
