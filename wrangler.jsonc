@@ -4,7 +4,9 @@
   "main": "./worker/index.ts",
   "compatibility_date": "2026-12-10",
   "compatibility_flags": ["nodejs_compat"],
+  "vars": {},
   "assets": { "not_found_handling": "single-page-application", "binding": "ASSETS" },
+  "r2_buckets": [{ "binding": "MEDIA_BUCKET", "bucket_name": "regal-empire-media" }],
   "observability": { "enabled": true },
   "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" }]
 }

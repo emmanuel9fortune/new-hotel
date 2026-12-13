@@ -6,6 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "db:migrate": "node --env-file=.env scripts/migrate.mjs",
+    "db:status": "node --env-file=.env scripts/migrate.mjs --status",
+    "db:verify": "node --env-file=.env scripts/migrate.mjs --verify",
+    "admin:bootstrap": "node --env-file=.env scripts/bootstrap-admin.mjs",
     "preview": "vite preview",
     "deploy": "npm run build && wrangler deploy"
   },
