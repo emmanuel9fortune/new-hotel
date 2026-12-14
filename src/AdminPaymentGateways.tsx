@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { siteConfig } from "./config";
+import { paymentProviderBrand } from "./paymentProviderBrand";
 import type { AdminSessionUser } from "./AdminInventory";
 import "./admin-payment-gateways.css";
 
@@ -63,7 +64,7 @@ export default function AdminPaymentGateways({ user, onSignOut }: { user: AdminS
         const form = forms[provider.code];
         const stored = gateways.filter((gateway) => gateway.providerCode === provider.code);
         const current = stored.find((gateway) => gateway.environment === form.environment);
-        return <article className="gateway-admin-card" key={provider.code}><div className="gateway-admin-card-heading"><span className={`gateway-letter gateway-${provider.code}`}>{provider.name.slice(0, 1)}</span><div><h2>{provider.name}</h2><p>{provider.note}</p></div><span className={`gateway-live-status${current?.isEnabled ? " enabled" : ""}`}>{current?.isEnabled ? "ENABLED" : "DISABLED"}</span></div>
+        return <article className={`gateway-admin-card gateway-${provider.code}`} key={provider.code}><div className="gateway-admin-card-heading"><span className="gateway-letter"><img src={paymentProviderBrand[provider.code].logo} alt={`${provider.name} logo`} /></span><div><h2>{provider.name}</h2><p>{provider.note}</p></div><span className={`gateway-live-status${current?.isEnabled ? " enabled" : ""}`}>{current?.isEnabled ? "ENABLED" : "DISABLED"}</span></div>
           <form className="gateway-admin-form" onSubmit={(event) => void save(event, provider.code)}><label>ENVIRONMENT<select value={form.environment} onChange={(event) => updateForm(provider.code, { environment: event.target.value as "test" | "live", isEnabled: gateways.find((gateway) => gateway.providerCode === provider.code && gateway.environment === event.target.value)?.isEnabled ?? false })}><option value="test">Test / sandbox</option><option value="live">Live</option></select></label>
             {["globalpay", "monnify"].includes(provider.code) && <label>API KEY<input type="password" autoComplete="new-password" value={form.apiKey} onChange={(event) => updateForm(provider.code, { apiKey: event.target.value })} placeholder={current?.hasApiKey ? "Saved securely · enter only to replace" : "Enter API key"} /></label>}
             {provider.code === "monnify" && <label>CONTRACT CODE<input value={form.contractCode || current?.contractCode || ""} onChange={(event) => updateForm(provider.code, { contractCode: event.target.value })} placeholder="Enter contract code" maxLength={80} /></label>}

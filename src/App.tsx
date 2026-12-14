@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import AdminApp from "./AdminApp";
 import { siteConfig } from "./config";
+import { paymentProviderBrand } from "./paymentProviderBrand";
 
 type Room = {
   id: string;
@@ -15,7 +16,7 @@ type Room = {
   description: string;
 };
 type AvailabilityItem = { roomTypeId: string; roomTypeName: string; availableRooms: number; totalRooms: number; requestedRooms: number; fitsGuestCount: boolean; available: boolean; reason: "no_inventory" | "guest_capacity" | "fully_booked" | null };
-type CartRoom = { id: string; name: string; priceNaira: number; maxGuests: number; sizeSqft: number | null; imageUrl: string; description: string; guest: StayGuest };
+type CartRoom = { id: string; name: string; priceNaira: number; maxGuests: number; sizeSqft: number | null; imageUrl: string; description: string; guest: StayGuest; checkIn: string; checkOut: string; adults: number; children: number };
 type SavedStaySearch = { checkIn: string; checkOut: string; adults: string; children: number };
 type StayGuest = { name: string; email: string; phone: string };
 const staySearchStorageKey = "regal-empire-stay-search-v1";
@@ -24,7 +25,7 @@ function getSavedStaySearch(): SavedStaySearch | null {
   try { const value = localStorage.getItem(staySearchStorageKey); return value ? JSON.parse(value) as SavedStaySearch : null; } catch { return null; }
 }
 function getSavedStayCart(): CartRoom[] {
-  try { const value = localStorage.getItem(stayCartStorageKey); const parsed = value ? JSON.parse(value) as CartRoom[] : []; return Array.isArray(parsed) ? [...new Map(parsed.map((room) => [room.id, { ...room, guest: room.guest ?? { name: "", email: "", phone: "" } }])).values()] : []; } catch { return []; }
+  try { const value = localStorage.getItem(stayCartStorageKey); const parsed = value ? JSON.parse(value) as CartRoom[] : []; const defaultStay = getSavedStaySearch() ?? { checkIn: toDateValue(new Date()), checkOut: toDateValue(shiftDate(new Date(), 1)), adults: "1", children: 0 }; return Array.isArray(parsed) ? [...new Map(parsed.map((room) => [room.id, { ...room, guest: room.guest ?? emptyGuest, checkIn: room.checkIn ?? defaultStay.checkIn, checkOut: room.checkOut ?? defaultStay.checkOut, adults: room.adults ?? Number(defaultStay.adults), children: room.children ?? defaultStay.children }])).values()] : []; } catch { return []; }
 }
 const emptyGuest: StayGuest = { name: "", email: "", phone: "" };
 
@@ -118,12 +119,14 @@ function PublicSite() {
   const [guestChildren, setGuestChildren] = useState(() => getSavedStaySearch()?.children ?? 0);
   const [bookingCart, setBookingCart] = useState<CartRoom[]>(getSavedStayCart);
   const [roomGuestDraft, setRoomGuestDraft] = useState<StayGuest>(emptyGuest);
+  const [roomStayDraft, setRoomStayDraft] = useState({ checkIn, checkOut, adults: Number(guestCount), children: guestChildren });
+  const [guestModalMessage, setGuestModalMessage] = useState("");
+  const [checkingRoomDates, setCheckingRoomDates] = useState(false);
   const [guestDetailsOpen, setGuestDetailsOpen] = useState(false);
   const [pendingRoom, setPendingRoom] = useState<Room | null>(null);
   const guestPickerRef = useRef<HTMLDetailsElement>(null);
   const [availabilityMessage, setAvailabilityMessage] = useState("");
   const [availabilityByType, setAvailabilityByType] = useState<Record<string, AvailabilityItem>>({});
-  const [availabilityChecking, setAvailabilityChecking] = useState(false);
   const roomCatalogSignature = rooms.map((room) => room.id).join("|");
   const activeCarouselRoom = rooms[roomSlide % rooms.length] ?? fallbackRooms[0];
   const previousCarouselRoom = rooms[(roomSlide - 1 + rooms.length) % rooms.length] ?? fallbackRooms[0];
@@ -267,29 +270,10 @@ function PublicSite() {
     }
   }
 
-  async function checkAvailability(event: FormEvent<HTMLFormElement>) {
+  function checkAvailability(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     localStorage.setItem(staySearchStorageKey, JSON.stringify({ checkIn, checkOut, adults: guestCount, children: guestChildren } satisfies SavedStaySearch));
-    setAvailabilityChecking(true);
-    setAvailabilityMessage("Checking room availability for your dates…");
-    try {
-      const params = new URLSearchParams({ checkIn, checkOut, adults: guestCount, children: String(guestChildren), rooms: "1" });
-      const response = await fetch(`${siteConfig.apiBaseUrl}/availability?${params}`);
-      const result = await response.json() as { results?: AvailabilityItem[]; error?: string };
-      if (!response.ok) throw new Error(result.error ?? "Room availability could not be checked.");
-      const byType = Object.fromEntries((result.results ?? []).map((item) => [item.roomTypeId, item]));
-      setAvailabilityByType(byType);
-      const matches = (result.results ?? []).filter((item) => item.available);
-      setAvailabilityMessage(matches.length
-        ? `${matches.length} room type${matches.length === 1 ? " is" : "s are"} available for ${checkIn} to ${checkOut}. Choose one below to continue.`
-        : "No rooms matching your guest count are available for those dates. Try different dates or contact our team.");
-      document.getElementById("rooms")?.scrollIntoView({ behavior: "smooth" });
-    } catch (error) {
-      setAvailabilityByType({});
-      setAvailabilityMessage(error instanceof Error ? error.message : "Room availability could not be checked. Please try again.");
-    } finally {
-      setAvailabilityChecking(false);
-    }
+    window.location.href = "/rooms/";
   }
 
   function addRoomToCart(room: Room) {
@@ -305,10 +289,12 @@ function PublicSite() {
     const existing = bookingCart.find((item) => item.id === room.id);
     setPendingRoom(room);
     setRoomGuestDraft(existing?.guest ?? emptyGuest);
+    setRoomStayDraft(existing ? { checkIn: existing.checkIn, checkOut: existing.checkOut, adults: existing.adults, children: existing.children } : { checkIn, checkOut, adults: Number(guestCount), children: guestChildren });
+    setGuestModalMessage("");
     setGuestDetailsOpen(true);
   }
 
-  function saveRoomToCart(room: Room, guest: StayGuest) {
+  function saveRoomToCart(room: Room, guest: StayGuest, visit: { checkIn: string; checkOut: string; adults: number; children: number }) {
     const currentCart = getSavedStayCart();
     if (currentCart.some((item) => item.id === room.id)) {
       setAvailabilityMessage(`${room.name} is already in your stay. Choose another room type to add a room.`);
@@ -316,7 +302,7 @@ function PublicSite() {
       setPendingRoom(null);
       return;
     }
-    const cartRoom: CartRoom = { id: room.id, name: room.name, priceNaira: room.priceNaira, maxGuests: room.maxGuests, sizeSqft: room.sizeSqft, imageUrl: room.imageUrl, description: room.description, guest };
+    const cartRoom: CartRoom = { id: room.id, name: room.name, priceNaira: room.priceNaira, maxGuests: room.maxGuests, sizeSqft: room.sizeSqft, imageUrl: room.imageUrl, description: room.description, guest, ...visit };
     const nextCart = [...currentCart, cartRoom];
     localStorage.setItem(stayCartStorageKey, JSON.stringify(nextCart));
     localStorage.setItem(staySearchStorageKey, JSON.stringify({ checkIn, checkOut, adults: guestCount, children: guestChildren } satisfies SavedStaySearch));
@@ -324,20 +310,41 @@ function PublicSite() {
     window.location.href = "/checkout/";
   }
 
-  function submitGuestDetails(event: FormEvent<HTMLFormElement>) {
+  async function submitGuestDetails(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!pendingRoom || !roomStayDraft.checkIn || roomStayDraft.checkOut <= roomStayDraft.checkIn) {
+      setGuestModalMessage("Choose a check-out date after the check-in date.");
+      return;
+    }
+    setCheckingRoomDates(true);
+    setGuestModalMessage("Confirming this room is available for the selected dates…");
+    try {
+      const params = new URLSearchParams({ checkIn: roomStayDraft.checkIn, checkOut: roomStayDraft.checkOut, adults: String(roomStayDraft.adults), children: String(roomStayDraft.children), rooms: "1" });
+      const response = await fetch(`${siteConfig.apiBaseUrl}/availability?${params}`);
+      const result = await response.json() as { results?: AvailabilityItem[]; error?: string };
+      if (!response.ok) throw new Error(result.error ?? "Room availability could not be confirmed.");
+      const status = (result.results ?? []).find((item) => item.roomTypeId === pendingRoom.id);
+      if (!status?.available) {
+        setGuestModalMessage(status?.reason === "no_inventory" ? "This room category has no physical rooms in the hotel inventory yet." : status?.reason === "guest_capacity" ? "This room cannot accommodate the selected guest count." : "This room is not available for those dates. Please choose another date range.");
+        return;
+      }
     const guest = { name: roomGuestDraft.name.trim(), email: roomGuestDraft.email.trim(), phone: roomGuestDraft.phone.trim() };
     setGuestDetailsOpen(false);
-    if (pendingRoom) saveRoomToCart(pendingRoom, guest);
+      saveRoomToCart(pendingRoom, guest, roomStayDraft);
     setPendingRoom(null);
+    } catch (error) {
+      setGuestModalMessage(error instanceof Error ? error.message : "Room availability could not be confirmed.");
+    } finally {
+      setCheckingRoomDates(false);
+    }
   }
 
   return <>
-    <div className={`contact-bar${menuOpen ? " is-hidden" : ""}`}><a href={siteConfig.links.maps} target="_blank" rel="noreferrer">{siteConfig.hotel.addressShort}</a><div className="contact-right"><a href={`tel:${siteConfig.hotel.primaryPhone}`}>TEL: {siteConfig.hotel.primaryPhoneDisplay}</a><a href={`tel:${siteConfig.hotel.secondaryPhone}`}>{siteConfig.hotel.secondaryPhoneDisplay}</a><div className="social-links"><a href={siteConfig.links.facebook} aria-label="Facebook" target="_blank" rel="noreferrer">f</a><a href={siteConfig.links.tiktok} aria-label="TikTok" target="_blank" rel="noreferrer">♪</a><a href={siteConfig.links.instagram} aria-label="Instagram" target="_blank" rel="noreferrer">◎</a></div></div></div>
-    <header className={`site-header${scrolled ? " is-scrolled" : ""}`}>
+    <div className={`contact-bar${menuOpen ? " is-hidden" : ""}${isCheckoutPage ? " checkout-contact-bar" : ""}`}><a href={siteConfig.links.maps} target="_blank" rel="noreferrer">{siteConfig.hotel.addressShort}</a><div className="contact-right"><a href={`tel:${siteConfig.hotel.primaryPhone}`}>TEL: {siteConfig.hotel.primaryPhoneDisplay}</a><a href={`tel:${siteConfig.hotel.secondaryPhone}`}>{siteConfig.hotel.secondaryPhoneDisplay}</a><div className="social-links"><a href={siteConfig.links.facebook} aria-label="Facebook" target="_blank" rel="noreferrer">f</a><a href={siteConfig.links.tiktok} aria-label="TikTok" target="_blank" rel="noreferrer">♪</a><a href={siteConfig.links.instagram} aria-label="Instagram" target="_blank" rel="noreferrer">◎</a></div></div></div>
+    <header className={`site-header${scrolled ? " is-scrolled" : ""}${isCheckoutPage ? " checkout-header" : ""}`}>
       <button className={`menu-trigger${menuOpen ? " is-open" : ""}`} onClick={() => setMenuOpen(!menuOpen)} aria-label={menuOpen ? "Close menu" : "Open menu"} aria-expanded={menuOpen} aria-controls="full-navigation"><span /><span /><span /></button>
       <nav className="primary-menu" aria-label="Primary navigation">
-        <a className={!isRoomsPage ? "current" : ""} href={sectionHref("home")}>HOME</a><a className={isRoomsPage ? "current" : ""} href="/rooms/">ROOMS</a>
+        <a className={!isRoomsPage && !isCheckoutPage ? "current" : ""} href={sectionHref("home")}>HOME</a><a className={isRoomsPage ? "current" : ""} href="/rooms/">ROOMS</a>
         <details className={`nav-dropdown${isFacilitiesPage || isRestaurantPage || isNewYorkerPage || isLavishRelaxationPage ? " current" : ""}`} onMouseEnter={(event) => { event.currentTarget.open = true; }} onMouseLeave={(event) => { event.currentTarget.open = false; }}>
           <summary>FACILITIES <span>⌄</span></summary>
           <div className="dropdown-panel"><a href="/facilities/">Facilities</a><a href="/our-restaurant/">Our Restaurant</a><a href="/newyorker-by-regal/">NewYorker by Regal</a><a href="/lavish-relaxation/">Lavish Relaxation</a></div>
@@ -348,7 +355,7 @@ function PublicSite() {
         </details>
       </nav>
       <a className="logo-link" href={sectionHref("home")} aria-label="Regal Empire Luxury Hotel home"><img src={logo} alt="Regal Empire Luxury Hotel" /></a>
-      <button className="header-book" onClick={() => isRoomsPage ? document.getElementById("rooms-collection")?.scrollIntoView({ behavior: "smooth" }) : isFacilitiesPage ? document.getElementById("facility-booking")?.scrollIntoView({ behavior: "smooth" }) : isRestaurantPage ? document.getElementById("restaurant-reservations")?.scrollIntoView({ behavior: "smooth" }) : isNewYorkerPage ? document.getElementById("poolside-reservations")?.scrollIntoView({ behavior: "smooth" }) : isLavishRelaxationPage ? document.getElementById("relaxation-booking")?.scrollIntoView({ behavior: "smooth" }) : isAboutPage ? document.getElementById("about-booking")?.scrollIntoView({ behavior: "smooth" }) : isContactPage ? document.getElementById("contact-form")?.scrollIntoView({ behavior: "smooth" }) : isGalleryPage ? document.getElementById("gallery-grid")?.scrollIntoView({ behavior: "smooth" }) : document.getElementById("booking")?.scrollIntoView({ behavior: "smooth" })}>Book Now</button>
+      <div className="header-actions">{bookingCart.length > 0 && <a className="header-cart" href="/checkout/" aria-label={`View your cart with ${bookingCart.length} room${bookingCart.length === 1 ? "" : "s"}`} title="View your cart"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 4h2l2.1 10.1a2 2 0 0 0 2 1.6h8.1a2 2 0 0 0 1.9-1.5L21 8H7M10 20a1 1 0 1 0 0-2 1 1 0 0 0 0 2Zm7 0a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" /></svg><span className="header-cart-count">{bookingCart.length}</span></a>}{!isCheckoutPage && <button className="header-book" onClick={() => isRoomsPage ? document.getElementById("rooms-collection")?.scrollIntoView({ behavior: "smooth" }) : isFacilitiesPage ? document.getElementById("facility-booking")?.scrollIntoView({ behavior: "smooth" }) : isRestaurantPage ? document.getElementById("restaurant-reservations")?.scrollIntoView({ behavior: "smooth" }) : isNewYorkerPage ? document.getElementById("poolside-reservations")?.scrollIntoView({ behavior: "smooth" }) : isLavishRelaxationPage ? document.getElementById("relaxation-booking")?.scrollIntoView({ behavior: "smooth" }) : isAboutPage ? document.getElementById("about-booking")?.scrollIntoView({ behavior: "smooth" }) : isContactPage ? document.getElementById("contact-form")?.scrollIntoView({ behavior: "smooth" }) : isGalleryPage ? document.getElementById("gallery-grid")?.scrollIntoView({ behavior: "smooth" }) : document.getElementById("booking")?.scrollIntoView({ behavior: "smooth" })}>Book Now</button>}</div>
       <nav id="full-navigation" className={menuOpen ? "site-menu open" : "site-menu"} aria-label="Full navigation" aria-hidden={!menuOpen}>
         <button type="button" className="menu-close" onPointerDown={() => setMenuOpen(false)} onClick={() => setMenuOpen(false)} aria-label="Close menu"><span aria-hidden="true">×</span></button>
         <div className="menu-topline">
@@ -415,7 +422,7 @@ function PublicSite() {
               <div className="guest-picker-row"><span>Children</span><div className="guest-stepper"><button type="button" aria-label="Remove one child" disabled={guestChildren <= 0} onClick={() => setGuestChildren((value) => Math.max(0, value - 1))}>−</button><output>{guestChildren}</output><button type="button" aria-label="Add one child" onClick={() => setGuestChildren((value) => Math.min(50, value + 1))}>+</button></div></div>
             </div>
           </details>
-          <button type="submit" disabled={availabilityChecking}>{availabilityChecking ? "Checking Availability…" : "Check Availability"}</button>
+          <button type="submit">Check Availability</button>
         </form>
       </section>
 
@@ -467,7 +474,7 @@ function PublicSite() {
 
     <footer className="site-footer" id="contact"><div className="footer-grid"><div className="footer-about"><img src={logo} alt={siteConfig.hotel.name} /><h2>{siteConfig.hotel.name}</h2><p>{siteConfig.hotel.name} is a premier luxury destination located at {siteConfig.hotel.address}. We blend world-class hospitality with authentic indigenous warmth, offering bespoke suites, fine dining, wellness, and curated Edo State experiences.</p></div><div><h3>Reach Out</h3><a href={`mailto:${siteConfig.hotel.email}`}>{siteConfig.hotel.email}</a><a href={`tel:${siteConfig.hotel.primaryPhone}`}>{siteConfig.hotel.primaryPhoneDisplay}</a><a href={`tel:${siteConfig.hotel.secondaryPhone}`}>{siteConfig.hotel.secondaryPhoneDisplay}</a><a href={siteConfig.links.maps} target="_blank" rel="noreferrer">Get Directions ↗</a></div><div><h3>Quick Links</h3><a href={sectionHref("home")}>Home</a><a href="/rooms/">Rooms</a><a href="/facilities/">Facilities</a><a href="/about-us/">About Us</a><a href="/contact/">Contact</a><a href="/gallery/">Gallery</a><a href="/our-restaurant/">Our Restaurant</a></div><div><h3>Stay Connected</h3><a href={siteConfig.links.facebook} target="_blank" rel="noreferrer">Facebook ↗</a><a href={siteConfig.links.instagram} target="_blank" rel="noreferrer">Instagram ↗</a><a href={siteConfig.links.tiktok} target="_blank" rel="noreferrer">TikTok ↗</a></div></div><div className="footer-bottom"><span>© {new Date().getFullYear()} {siteConfig.hotel.name}. All Rights Reserved.</span><div><a href={siteConfig.links.privacy}>Privacy Policy</a><a href={siteConfig.links.cancellation}>Cancellation Policy</a><a href={siteConfig.links.terms}>Terms & Conditions</a><a href={siteConfig.links.refunds}>Refund Policy</a></div></div></footer>
 
-    {guestDetailsOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) { setGuestDetailsOpen(false); setPendingRoom(null); } }}><section className="booking-modal guest-details-modal" role="dialog" aria-modal="true" aria-labelledby="guest-details-title"><button className="modal-close" type="button" aria-label="Close guest details" onClick={() => { setGuestDetailsOpen(false); setPendingRoom(null); }}>×</button><p className="section-kicker">ROOM GUEST DETAILS</p><h2 id="guest-details-title">Who will stay in this room?</h2><p className="modal-price">{pendingRoom?.name ?? "Your selected room"}{bookingCart.some((room) => room.id === pendingRoom?.id) ? " · update guest details" : " · one guest profile for this room"}</p><form onSubmit={submitGuestDetails}><label>FULL NAME<input autoComplete="name" required value={roomGuestDraft.name} onChange={(event) => setRoomGuestDraft({ ...roomGuestDraft, name: event.target.value })} /></label><label>EMAIL ADDRESS<input type="email" autoComplete="email" required value={roomGuestDraft.email} onChange={(event) => setRoomGuestDraft({ ...roomGuestDraft, email: event.target.value })} /></label><label>PHONE NUMBER<input type="tel" autoComplete="tel" required value={roomGuestDraft.phone} onChange={(event) => setRoomGuestDraft({ ...roomGuestDraft, phone: event.target.value })} /></label><button className="modal-submit" type="submit">PROCEED TO YOUR STAY</button></form></section></div>}
+    {guestDetailsOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !checkingRoomDates) { setGuestDetailsOpen(false); setPendingRoom(null); } }}><section className="booking-modal guest-details-modal" role="dialog" aria-modal="true" aria-labelledby="guest-details-title"><button className="modal-close" type="button" aria-label="Close guest details" disabled={checkingRoomDates} onClick={() => { setGuestDetailsOpen(false); setPendingRoom(null); }}>×</button><p className="section-kicker">ROOM GUEST DETAILS</p><h2 id="guest-details-title">Who will stay in this room?</h2><p className="modal-price">{pendingRoom?.name ?? "Your selected room"} · set this room’s guests and visiting period</p><form onSubmit={submitGuestDetails}><div className="guest-modal-dates"><label>CHECK IN<input type="date" required min={toDateValue(new Date())} value={roomStayDraft.checkIn} onChange={(event) => { const nextCheckIn = event.target.value; setRoomStayDraft((current) => ({ ...current, checkIn: nextCheckIn, checkOut: current.checkOut <= nextCheckIn ? toDateValue(shiftDate(new Date(`${nextCheckIn}T00:00:00`), 1)) : current.checkOut })); }} /></label><label>CHECK OUT<input type="date" required min={roomStayDraft.checkIn ? toDateValue(shiftDate(new Date(`${roomStayDraft.checkIn}T00:00:00`), 1)) : toDateValue(shiftDate(new Date(), 1))} value={roomStayDraft.checkOut} onChange={(event) => setRoomStayDraft((current) => ({ ...current, checkOut: event.target.value }))} /></label></div><div className="guest-modal-dates guest-count-fields"><label>ADULTS<input type="number" required min="1" max={pendingRoom?.maxGuests ?? 10} value={roomStayDraft.adults} onChange={(event) => setRoomStayDraft((current) => ({ ...current, adults: Number(event.target.value) }))} /></label><label>CHILDREN<input type="number" required min="0" max={pendingRoom?.maxGuests ?? 10} value={roomStayDraft.children} onChange={(event) => setRoomStayDraft((current) => ({ ...current, children: Number(event.target.value) }))} /></label></div><label>FULL NAME<input autoComplete="name" required value={roomGuestDraft.name} onChange={(event) => setRoomGuestDraft({ ...roomGuestDraft, name: event.target.value })} /></label><label>EMAIL ADDRESS<input type="email" autoComplete="email" required value={roomGuestDraft.email} onChange={(event) => setRoomGuestDraft({ ...roomGuestDraft, email: event.target.value })} /></label><label>PHONE NUMBER<input type="tel" autoComplete="tel" required value={roomGuestDraft.phone} onChange={(event) => setRoomGuestDraft({ ...roomGuestDraft, phone: event.target.value })} /></label>{guestModalMessage && <p className="modal-message" role="status">{guestModalMessage}</p>}<button className="modal-submit" type="submit" disabled={checkingRoomDates}>{checkingRoomDates ? "CHECKING ROOM DETAILS…" : "PROCEED TO YOUR STAY"}</button></form></section></div>}
     {roomVideoOpen && <div className="room-video-modal" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setRoomVideoOpen(false); }}><section className="room-video-dialog" role="dialog" aria-modal="true" aria-label="Regal Empire room video"><button type="button" className="room-video-close" onClick={() => setRoomVideoOpen(false)} aria-label="Close room video">×</button><iframe src="https://www.youtube-nocookie.com/embed/zC2_OU5JeTM?autoplay=1&playsinline=1" title="Regal Empire Luxury Hotel room video" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" referrerPolicy="strict-origin-when-cross-origin" allowFullScreen /></section></div>}
     <nav className="floating-socials" aria-label="Connect with Regal Empire">
       <a className="floating-social instagram" href={siteConfig.links.instagram} target="_blank" rel="noreferrer" aria-label="Visit Regal Empire on Instagram">
@@ -485,14 +492,17 @@ function PublicSite() {
 
 function CheckoutLandingPage() {
   const [cart, setCart] = useState<CartRoom[]>(getSavedStayCart);
-  const [stay, setStay] = useState<SavedStaySearch>(() => getSavedStaySearch() ?? { checkIn: toDateValue(new Date()), checkOut: toDateValue(shiftDate(new Date(), 1)), adults: "1", children: 0 });
   const [methods, setMethods] = useState<Array<{ code: string; name: string; available: boolean }>>([]);
   const [selectedMethod, setSelectedMethod] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmedReference, setConfirmedReference] = useState("");
-  const nights = Math.max(1, (Date.parse(`${stay.checkOut}T00:00:00Z`) - Date.parse(`${stay.checkIn}T00:00:00Z`)) / 86_400_000 || 1);
-  const total = cart.reduce((sum, room) => sum + Number(room.priceNaira) * nights, 0);
+  const nightsFor = (room: CartRoom) => Math.max(1, (Date.parse(`${room.checkOut}T00:00:00Z`) - Date.parse(`${room.checkIn}T00:00:00Z`)) / 86_400_000 || 1);
+  const totalNights = cart.reduce((sum, room) => sum + nightsFor(room), 0);
+  const total = cart.reduce((sum, room) => sum + Number(room.priceNaira) * nightsFor(room), 0);
+  const totalAdults = cart.reduce((sum, room) => sum + room.adults, 0);
+  const totalChildren = cart.reduce((sum, room) => sum + room.children, 0);
+  const invalidRoomDetails = cart.some((room) => !room.checkIn || !room.checkOut || room.checkOut <= room.checkIn || room.adults < 1 || room.children < 0 || room.adults + room.children > room.maxGuests || !room.guest.name.trim() || !/^\S+@\S+\.\S+$/.test(room.guest.email) || !room.guest.phone.trim());
 
   useEffect(() => {
     fetch(`${siteConfig.apiBaseUrl}/payment-methods`).then(async (response) => {
@@ -528,18 +538,17 @@ function CheckoutLandingPage() {
   }, [confirmedReference]);
 
   async function beginCheckout() {
-    if (!cart.length || !selectedMethod || cart.some((room) => !room.guest.name.trim() || !/^\S+@\S+\.\S+$/.test(room.guest.email) || !room.guest.phone.trim())) return;
+    if (!cart.length || !selectedMethod || invalidRoomDetails) return;
     const primaryGuest = cart[0].guest;
     setBusy(true);
     setMessage("Securing your selected rooms and preparing checkout…");
     try {
       const response = await fetch(`${siteConfig.apiBaseUrl}/checkout`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ guestName: primaryGuest.name, email: primaryGuest.email, phone: primaryGuest.phone, roomGuests: cart.map((room) => ({ roomTypeId: room.id, ...room.guest })), checkIn: stay.checkIn, checkOut: stay.checkOut, adults: Number(stay.adults), children: stay.children, roomTypeIds: cart.map((room) => room.id), providerCode: selectedMethod, idempotencyKey: crypto.randomUUID() }),
+        body: JSON.stringify({ guestName: primaryGuest.name, email: primaryGuest.email, phone: primaryGuest.phone, roomGuests: cart.map((room) => ({ roomTypeId: room.id, ...room.guest, checkIn: room.checkIn, checkOut: room.checkOut, adults: room.adults, children: room.children })), adults: totalAdults, children: totalChildren, roomTypeIds: cart.map((room) => room.id), providerCode: selectedMethod, idempotencyKey: crypto.randomUUID() }),
       });
       const result = await response.json() as { checkoutUrl?: string; bookingReference?: string; error?: string };
       if (!response.ok || !result.checkoutUrl) throw new Error(result.error ?? "Secure payment checkout could not be started.");
-      localStorage.setItem(staySearchStorageKey, JSON.stringify(stay));
       window.location.assign(result.checkoutUrl);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Secure payment checkout could not be started. Your cart is unchanged.");
@@ -559,19 +568,34 @@ function CheckoutLandingPage() {
     localStorage.setItem(stayCartStorageKey, JSON.stringify(nextCart));
   }
 
+  function updateRoomDates(roomId: string, field: "checkIn" | "checkOut", value: string) {
+    const nextCart = cart.map((room) => {
+      if (room.id !== roomId) return room;
+      const next = { ...room, [field]: value };
+      if (field === "checkIn" && next.checkOut <= value) next.checkOut = toDateValue(shiftDate(new Date(`${value}T00:00:00`), 1));
+      return next;
+    });
+    setCart(nextCart);
+    localStorage.setItem(stayCartStorageKey, JSON.stringify(nextCart));
+  }
+
+  function updateRoomParty(roomId: string, field: "adults" | "children", value: number) {
+    const nextCart = cart.map((room) => room.id === roomId ? { ...room, [field]: value } : room);
+    setCart(nextCart);
+    localStorage.setItem(stayCartStorageKey, JSON.stringify(nextCart));
+  }
+
   return <section className="checkout-page">
     {confirmedReference && <div className="checkout-confirmed-banner"><span>✓</span><div><b>Reservation confirmed</b><small>Reference {confirmedReference}</small></div><a href="/">RETURN TO HOTEL</a></div>}
     <div className="checkout-page-top"><a href="/rooms/" className="checkout-back-link">← CONTINUE BROWSING ROOMS</a><span>01 <i /> 02 <i /> 03</span></div>
-    <header className="checkout-page-heading"><p className="section-kicker">YOUR STAY · SECURE CHECKOUT</p><h1>Complete your<br /><em>Regal stay.</em></h1><p>Your selected rooms are together in one stay. You can return to the room list to add another room type; a room type can only appear once in your cart.</p></header>
+    <header className="checkout-page-heading"><p className="section-kicker">YOUR STAY · SECURE CHECKOUT</p><h1>Complete your<br /><em>Regal stay.</em></h1><p>Every room keeps its own travelers, guest contact, and visiting dates together. You can return to the room list to add another room type; a room type can only appear once in your cart.</p></header>
     <div className="checkout-page-layout">
       <div className="checkout-page-main">
         <section className="checkout-cart-section"><div className="checkout-section-heading"><div><p className="section-kicker">YOUR SELECTION</p><h2>Rooms in your stay <span>{cart.length}</span></h2></div><a href="/rooms/">＋ ADD ANOTHER ROOM</a></div>
-          {cart.length ? <div className="checkout-cart-list">{cart.map((room, index) => <article className="checkout-cart-room" key={room.id}><img src={room.imageUrl} alt={room.name} /><div><span>ROOM {String(index + 1).padStart(2, "0")}</span><h3>{room.name}</h3><p>{room.sizeSqft ? `${room.sizeSqft.toLocaleString("en-NG")} ft² · ` : ""}{room.maxGuests} guests · {nights} night{nights === 1 ? "" : "s"}</p><b>₦{(Number(room.priceNaira) * nights).toLocaleString("en-NG")}</b></div><button type="button" onClick={() => removeRoom(room.id)} aria-label={`Remove ${room.name} from your stay`}>REMOVE</button></article>)}</div> : <div className="checkout-cart-empty"><span>⌂</span><h3>Your stay is empty</h3><p>Choose an available room to begin. Add another room from a different room type before checking out.</p><a href="/rooms/">EXPLORE ROOMS <span>↗</span></a></div>}
+          {cart.length ? <div className="checkout-cart-list">{cart.map((room, index) => { const roomNights = nightsFor(room); const roomSubtotal = Number(room.priceNaira) * roomNights; return <div className="checkout-room-package" key={room.id}><article className="checkout-cart-room"><img src={room.imageUrl} alt={room.name} /><div><span>ROOM {String(index + 1).padStart(2, "0")}</span><h3>{room.name}</h3><p>{room.sizeSqft ? `${room.sizeSqft.toLocaleString("en-NG")} ft² · ` : ""}{roomNights} night{roomNights === 1 ? "" : "s"}</p><p>{room.checkIn} → {room.checkOut} · {room.adults} adult{room.adults === 1 ? "" : "s"} · {room.children} child{room.children === 1 ? "" : "ren"}</p><div className="checkout-cart-room-price"><span>₦{Number(room.priceNaira).toLocaleString("en-NG")} × {roomNights} night{roomNights === 1 ? "" : "s"}</span><b>ROOM SUBTOTAL · ₦{roomSubtotal.toLocaleString("en-NG")}</b></div></div><button type="button" onClick={() => removeRoom(room.id)} aria-label={`Remove ${room.name} from your cart`}>REMOVE</button></article><div className="checkout-room-guest"><div className="checkout-room-guest-title"><span>THIS ROOM’S GUEST &amp; VISITING DETAILS</span><b>{room.name}</b></div><div className="checkout-stay-grid checkout-room-dates"><label>CHECK IN<input type="date" required min={toDateValue(new Date())} value={room.checkIn} onChange={(event) => updateRoomDates(room.id, "checkIn", event.target.value)} /></label><label>CHECK OUT<input type="date" required min={toDateValue(shiftDate(new Date(`${room.checkIn}T00:00:00`), 1))} value={room.checkOut} onChange={(event) => updateRoomDates(room.id, "checkOut", event.target.value)} /></label></div><div className="checkout-stay-grid checkout-room-dates"><label>ADULTS<input type="number" required min="1" max={room.maxGuests} value={room.adults} onChange={(event) => updateRoomParty(room.id, "adults", Number(event.target.value))} /></label><label>CHILDREN<input type="number" required min="0" max={room.maxGuests} value={room.children} onChange={(event) => updateRoomParty(room.id, "children", Number(event.target.value))} /></label></div><div className="checkout-guest-grid"><label>FULL NAME<input autoComplete="name" required value={room.guest.name} onChange={(event) => updateRoomGuest(room.id, "name", event.target.value)} /></label><label>EMAIL ADDRESS<input type="email" autoComplete="email" required value={room.guest.email} onChange={(event) => updateRoomGuest(room.id, "email", event.target.value)} /></label><label>PHONE NUMBER<input type="tel" autoComplete="tel" required value={room.guest.phone} onChange={(event) => updateRoomGuest(room.id, "phone", event.target.value)} /></label></div></div></div>; })}</div> : <div className="checkout-cart-empty"><span>⌂</span><h3>Your stay is empty</h3><p>Choose an available room to begin. Add another room from a different room type before checking out.</p><a href="/rooms/">EXPLORE ROOMS <span>↗</span></a></div>}
         </section>
-        <section className="checkout-stay-details"><div className="checkout-section-heading"><div><p className="section-kicker">STAY DETAILS</p><h2>When are you visiting?</h2></div></div><div className="checkout-stay-grid"><label>CHECK IN<input type="date" value={stay.checkIn} min={toDateValue(new Date())} onChange={(event) => { const next = { ...stay, checkIn: event.target.value }; if (next.checkOut <= next.checkIn) next.checkOut = toDateValue(shiftDate(new Date(`${event.target.value}T00:00:00`), 1)); setStay(next); localStorage.setItem(staySearchStorageKey, JSON.stringify(next)); }} /></label><label>CHECK OUT<input type="date" value={stay.checkOut} min={toDateValue(shiftDate(new Date(`${stay.checkIn}T00:00:00`), 1))} onChange={(event) => { const next = { ...stay, checkOut: event.target.value }; setStay(next); localStorage.setItem(staySearchStorageKey, JSON.stringify(next)); }} /></label><label>ADULTS<input type="number" min="1" max="10" value={stay.adults} onChange={(event) => { const next = { ...stay, adults: event.target.value }; setStay(next); localStorage.setItem(staySearchStorageKey, JSON.stringify(next)); }} /></label><label>CHILDREN<input type="number" min="0" max="10" value={stay.children} onChange={(event) => { const next = { ...stay, children: Number(event.target.value) }; setStay(next); localStorage.setItem(staySearchStorageKey, JSON.stringify(next)); }} /></label></div></section>
-        <section className="checkout-guest-section"><div className="checkout-section-heading"><div><p className="section-kicker">ROOM GUESTS</p><h2>Guest details for each room</h2></div></div><div className="checkout-room-guests">{cart.map((room, index) => <div className="checkout-room-guest" key={room.id}><div className="checkout-room-guest-title"><span>ROOM {String(index + 1).padStart(2, "0")}</span><b>{room.name}</b></div><div className="checkout-guest-grid"><label>FULL NAME<input autoComplete="name" required value={room.guest.name} onChange={(event) => updateRoomGuest(room.id, "name", event.target.value)} /></label><label>EMAIL ADDRESS<input type="email" autoComplete="email" required value={room.guest.email} onChange={(event) => updateRoomGuest(room.id, "email", event.target.value)} /></label><label>PHONE NUMBER<input type="tel" autoComplete="tel" required value={room.guest.phone} onChange={(event) => updateRoomGuest(room.id, "phone", event.target.value)} /></label></div></div>)}</div></section>
       </div>
-      <aside className="checkout-page-summary"><p className="section-kicker">PAYMENT METHOD</p><h2>Choose how to pay.</h2><p className="checkout-payment-intro">Select a secure payment provider. Only gateways enabled by the hotel are available.</p><div className="checkout-payment-methods">{methods.map((method) => <label key={method.code} className={`${method.available ? "is-enabled" : "is-disabled"}${selectedMethod === method.code ? " is-selected" : ""}`}><input type="radio" name="paymentMethod" value={method.code} disabled={!method.available || busy || Boolean(confirmedReference)} checked={selectedMethod === method.code} onChange={() => setSelectedMethod(method.code)} /><span className={`payment-provider-mark provider-${method.code}`}>{method.name.slice(0, 1)}</span><span><b>{method.name}</b><small>{method.available ? "Secure online payment" : "Not enabled yet"}</small></span><i>{method.available ? "○" : "—"}</i></label>)}</div>{methods.length > 0 && !methods.some((method) => method.available) && <p className="checkout-gateway-notice">Online payment is not configured yet. Payment providers will appear here when enabled by the hotel administrator.</p>}<div className="checkout-summary-divider" /><div className="checkout-summary-line"><span>{cart.length} room{cart.length === 1 ? "" : "s"} · {nights} night{nights === 1 ? "" : "s"}</span><b>₦{total.toLocaleString("en-NG")}</b></div><div className="checkout-summary-total"><span>Estimated total</span><b>₦{total.toLocaleString("en-NG")}</b></div><p className="checkout-summary-foot">Rooms are held briefly while you pay. Your reservation is confirmed when the selected provider verifies payment.</p><button className="checkout-pay-button" type="button" disabled={!cart.length || cart.some((room) => !room.guest.name.trim() || !/^\S+@\S+\.\S+$/.test(room.guest.email) || !room.guest.phone.trim()) || !selectedMethod || !methods.find((method) => method.code === selectedMethod)?.available || busy || Boolean(confirmedReference)} onClick={() => void beginCheckout()}>{busy ? "PREPARING SECURE CHECKOUT…" : selectedMethod ? `CONTINUE WITH ${methods.find((method) => method.code === selectedMethod)?.name?.toUpperCase()}` : "SELECT A PAYMENT METHOD"}<span>↗</span></button>{message && <p className="checkout-gateway-notice" role="status">{message}</p>}</aside>
+      <aside className="checkout-page-summary"><p className="section-kicker">PAYMENT METHOD</p><h2>Choose how to pay.</h2><p className="checkout-payment-intro">Select a secure payment provider. Only gateways enabled by the hotel are available.</p><div className="checkout-payment-methods">{methods.map((method) => <label key={method.code} style={{ "--provider-color": paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.color ?? "#ab8e58", "--provider-tint": paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.tint ?? "#fff" } as React.CSSProperties} className={`provider-${method.code} ${method.available ? "is-enabled" : "is-disabled"}${selectedMethod === method.code ? " is-selected" : ""}`}><input type="radio" name="paymentMethod" value={method.code} disabled={!method.available || busy || Boolean(confirmedReference)} checked={selectedMethod === method.code} onChange={() => setSelectedMethod(method.code)} /><span className="payment-provider-mark"><img src={paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.logo} alt={`${method.name} logo`} /></span><span><b>{method.name}</b><small>{method.available ? "Secure online payment" : "Not enabled yet"}</small></span><i>{method.available ? "○" : "—"}</i></label>)}</div>{methods.length > 0 && !methods.some((method) => method.available) && <p className="checkout-gateway-notice">Online payment is not configured yet. Payment providers will appear here when enabled by the hotel administrator.</p>}<div className="checkout-summary-divider" /><div className="checkout-summary-line"><span>{cart.length} room{cart.length === 1 ? "" : "s"} · {totalNights} room-night{totalNights === 1 ? "" : "s"}</span><b>₦{total.toLocaleString("en-NG")}</b></div><div className="checkout-summary-total"><span>Estimated total</span><b>₦{total.toLocaleString("en-NG")}</b></div><p className="checkout-summary-foot">Rooms are held briefly while you pay. Your reservation is confirmed when the selected provider verifies payment.</p><button className="checkout-pay-button" type="button" disabled={!cart.length || cart.some((room) => !room.checkIn || !room.checkOut || room.checkOut <= room.checkIn || !room.guest.name.trim() || !/^\S+@\S+\.\S+$/.test(room.guest.email) || !room.guest.phone.trim()) || !selectedMethod || !methods.find((method) => method.code === selectedMethod)?.available || busy || Boolean(confirmedReference)} onClick={() => void beginCheckout()}>{busy ? "PREPARING SECURE CHECKOUT…" : selectedMethod ? `CONTINUE WITH ${methods.find((method) => method.code === selectedMethod)?.name?.toUpperCase()}` : "SELECT A PAYMENT METHOD"}<span>↗</span></button>{message && <p className="checkout-gateway-notice" role="status">{message}</p>}</aside>
     </div>
   </section>;
 }

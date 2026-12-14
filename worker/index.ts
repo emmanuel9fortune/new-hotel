@@ -719,12 +719,10 @@ app.get("/availability", async (c) => {
 
 app.post("/checkout", async (c) => {
   const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
-  const checkIn = typeof body?.checkIn === "string" ? body.checkIn : "";
-  const checkOut = typeof body?.checkOut === "string" ? body.checkOut : "";
   const adults = Number(body?.adults);
   const children = Number(body?.children ?? 0);
   const roomTypeIds = Array.isArray(body?.roomTypeIds) ? [...new Set(body.roomTypeIds.filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id)))] : [];
-  const roomGuests: Array<{ roomTypeId: string; name: string; email: string; phone: string }> = [];
+  const roomGuests: Array<{ roomTypeId: string; name: string; email: string; phone: string; checkIn: string; checkOut: string; adults: number; children: number }> = [];
   if (Array.isArray(body?.roomGuests)) for (const value of body.roomGuests) {
     if (!value || typeof value !== "object") continue;
     const item = value as Record<string, unknown>;
@@ -733,6 +731,10 @@ app.post("/checkout", async (c) => {
       name: typeof item.name === "string" ? item.name.trim() : "",
       email: typeof item.email === "string" ? item.email.trim().toLowerCase() : "",
       phone: typeof item.phone === "string" ? item.phone.trim() : "",
+      checkIn: typeof item.checkIn === "string" ? item.checkIn : "",
+      checkOut: typeof item.checkOut === "string" ? item.checkOut : "",
+      adults: Number(item.adults),
+      children: Number(item.children),
     });
   }
   const roomGuestsByType = new Map(roomGuests.map((guest) => [guest.roomTypeId, guest]));
@@ -740,17 +742,22 @@ app.post("/checkout", async (c) => {
   const guestName = primaryGuestDetails?.name ?? "";
   const email = primaryGuestDetails?.email ?? "";
   const phone = primaryGuestDetails?.phone ?? "";
+  const guestsAdultTotal = roomGuests.reduce((sum, guest) => sum + guest.adults, 0);
+  const guestsChildTotal = roomGuests.reduce((sum, guest) => sum + guest.children, 0);
   const providerCode = typeof body?.providerCode === "string" ? body.providerCode : "";
   const idempotencyKey = typeof body?.idempotencyKey === "string" ? body.idempotencyKey : "";
   if (!guestName || guestName.length > 160 || !/^\S+@\S+\.\S+$/.test(email) || email.length > 254 || !phone || phone.length > 32
-    || !validStayDate(checkIn) || !validStayDate(checkOut) || checkOut <= checkIn || !Number.isInteger(adults) || adults < 1
+    || !Number.isInteger(adults) || adults < 1
     || !Number.isInteger(children) || children < 0 || roomTypeIds.length < 1 || roomTypeIds.length > 10
     || typeof body?.roomTypeIds !== "undefined" && (body.roomTypeIds as unknown[]).length !== roomTypeIds.length
     || roomGuests.length !== roomTypeIds.length || roomGuestsByType.size !== roomTypeIds.length
-    || roomTypeIds.some((roomTypeId) => { const guest = roomGuestsByType.get(roomTypeId); return !guest || !guest.name || guest.name.length > 160 || !/^\S+@\S+\.\S+$/.test(guest.email) || guest.email.length > 254 || !guest.phone || guest.phone.length > 32; })
+    || adults !== guestsAdultTotal || children !== guestsChildTotal
+    || roomTypeIds.some((roomTypeId) => { const guest = roomGuestsByType.get(roomTypeId); return !guest || !guest.name || guest.name.length > 160 || !/^\S+@\S+\.\S+$/.test(guest.email) || guest.email.length > 254 || !guest.phone || guest.phone.length > 32 || !validStayDate(guest.checkIn) || !validStayDate(guest.checkOut) || guest.checkOut <= guest.checkIn || !Number.isInteger(guest.adults) || guest.adults < 1 || !Number.isInteger(guest.children) || guest.children < 0; })
     || !["paystack", "flutterwave", "globalpay", "monnify"].includes(providerCode) || !/^[\w-]{16,180}$/.test(idempotencyKey)) {
-    return c.json({ error: "Please review the guest details for each selected room, stay dates, room selection, and payment provider." }, 400);
+    return c.json({ error: "Please review each room's guest, traveler, and visiting details, room selection, and payment provider." }, 400);
   }
+  const groupCheckIn = roomGuests.reduce((earliest, guest) => guest.checkIn < earliest ? guest.checkIn : earliest, roomGuests[0].checkIn);
+  const groupCheckOut = roomGuests.reduce((latest, guest) => guest.checkOut > latest ? guest.checkOut : latest, roomGuests[0].checkOut);
   const db = getDb(c.env.HYPERDRIVE.connectionString);
   const [gateway] = await db.select().from(paymentGatewayConfigs).where(and(
     eq(paymentGatewayConfigs.providerCode, providerCode), eq(paymentGatewayConfigs.isEnabled, true), eq(paymentGatewayConfigs.credentialStatus, "valid"),
@@ -769,7 +776,6 @@ app.post("/checkout", async (c) => {
   const paymentReference = `PAY-${crypto.randomUUID().replaceAll("-", "").slice(0, 24).toUpperCase()}`;
   const now = new Date();
   const holdExpiresAt = new Date(now.getTime() + 20 * 60_000);
-  const nights = (Date.parse(`${checkOut}T00:00:00Z`) - Date.parse(`${checkIn}T00:00:00Z`)) / 86_400_000;
   let createdGroupId: string | null = null;
   try {
     const prepared = await db.transaction(async (tx) => {
@@ -782,23 +788,32 @@ app.post("/checkout", async (c) => {
       }
       const selectedTypes = await tx.select().from(roomTypesTable).where(and(eq(roomTypesTable.isBookable, true), inArray(roomTypesTable.id, roomTypeIds)));
       if (selectedTypes.length !== roomTypeIds.length) throw Object.assign(new Error("One or more selected room types are no longer bookable."), { code: "INVALID_ROOM" });
-      const totalGuests = adults + children;
-      if (totalGuests > selectedTypes.reduce((capacity, roomType) => capacity + roomType.maxOccupancy, 0)) throw Object.assign(new Error("The selected rooms do not have enough total guest capacity."), { code: "CAPACITY" });
+      const guestLimitRoom = selectedTypes.find((roomType) => {
+        const roomGuest = roomGuestsByType.get(roomType.id)!;
+        return roomGuest.adults + roomGuest.children > roomType.maxOccupancy;
+      });
+      if (guestLimitRoom) throw Object.assign(new Error(`${guestLimitRoom.name} accommodates up to ${guestLimitRoom.maxOccupancy} travelers.`), { code: "CAPACITY" });
       const candidates = await tx.select({ id: rooms.id, roomTypeId: rooms.roomTypeId, roomNumber: rooms.roomNumber }).from(rooms).where(and(inArray(rooms.roomTypeId, roomTypeIds), eq(rooms.operationalStatus, "operational"))).orderBy(rooms.roomTypeId, rooms.roomNumber).for("update", { skipLocked: true });
-      const overlaps = candidates.length ? await tx.select({ roomId: bookingRooms.roomId, status: bookings.status, allocationStatus: bookingRooms.allocationStatus, holdExpiresAt: bookings.holdExpiresAt })
-        .from(bookingRooms).innerJoin(bookings, eq(bookingRooms.bookingId, bookings.id)).where(and(inArray(bookingRooms.roomId, candidates.map((room) => room.id)), or(and(gt(bookingRooms.checkOut, checkIn), lt(bookingRooms.checkIn, checkOut)), eq(bookingRooms.allocationStatus, "checked_in")))) : [];
-      const occupied = new Set(overlaps.filter((allocation) => ["held", "confirmed", "checked_in"].includes(allocation.allocationStatus)
-        && ["hold", "pending_payment", "confirmed", "checked_in"].includes(allocation.status)
-        && (!["hold", "pending_payment"].includes(allocation.status) || Boolean(allocation.holdExpiresAt && allocation.holdExpiresAt.getTime() > now.getTime()))).map((allocation) => allocation.roomId));
-      const assigned = roomTypeIds.map((roomTypeId) => candidates.find((room) => room.roomTypeId === roomTypeId && !occupied.has(room.id))).filter((room) => room !== undefined);
+      const overlaps = candidates.length ? await tx.select({ roomId: bookingRooms.roomId, status: bookings.status, allocationStatus: bookingRooms.allocationStatus, holdExpiresAt: bookings.holdExpiresAt, checkIn: bookingRooms.checkIn, checkOut: bookingRooms.checkOut })
+        .from(bookingRooms).innerJoin(bookings, eq(bookingRooms.bookingId, bookings.id)).where(inArray(bookingRooms.roomId, candidates.map((room) => room.id))) : [];
+      const assigned = roomTypeIds.map((roomTypeId) => {
+        const visit = roomGuestsByType.get(roomTypeId)!;
+        return candidates.find((room) => room.roomTypeId === roomTypeId && !overlaps.some((allocation) => allocation.roomId === room.id
+          && ["held", "confirmed", "checked_in"].includes(allocation.allocationStatus)
+          && ["hold", "pending_payment", "confirmed", "checked_in"].includes(allocation.status)
+          && (!["hold", "pending_payment"].includes(allocation.status) || Boolean(allocation.holdExpiresAt && allocation.holdExpiresAt.getTime() > now.getTime()))
+          && (allocation.allocationStatus === "checked_in" || allocation.checkOut > visit.checkIn && allocation.checkIn < visit.checkOut)));
+      }).filter((room) => room !== undefined);
       if (assigned.length !== roomTypeIds.length) throw Object.assign(new Error("A selected room was just booked. Return to rooms and choose another option."), { code: "NO_AVAILABILITY" });
 
       const prices = new Map<string, number[]>();
       const standard = await tx.select({ id: ratePlans.id }).from(ratePlans).where(eq(ratePlans.code, "standard")).limit(1);
       for (const roomType of selectedTypes) {
+        const visit = roomGuestsByType.get(roomType.id)!;
+        const nights = (Date.parse(`${visit.checkOut}T00:00:00Z`) - Date.parse(`${visit.checkIn}T00:00:00Z`)) / 86_400_000;
         const nightly: number[] = [];
         for (let offset = 0; offset < nights; offset += 1) {
-          const serviceDate = new Date(Date.parse(`${checkIn}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10);
+          const serviceDate = new Date(Date.parse(`${visit.checkIn}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10);
           const dated = standard[0] ? await tx.select({ amount: roomRates.nightlyRate }).from(roomRates).where(and(eq(roomRates.roomTypeId, roomType.id), eq(roomRates.ratePlanId, standard[0].id), eq(roomRates.isActive, true), lte(roomRates.validFrom, serviceDate), gt(roomRates.validTo, serviceDate))).limit(1) : [];
           nightly.push(Number(dated[0]?.amount ?? roomType.defaultNightlyRate));
         }
@@ -811,7 +826,7 @@ app.post("/checkout", async (c) => {
       const [firstName, ...lastName] = guestName.split(/\s+/);
       if (primaryGuest) [primaryGuest] = await tx.update(guests).set({ firstName: firstName || guestName, lastName: lastName.join(" "), updatedAt: now }).where(eq(guests.id, primaryGuest.id)).returning();
       else [primaryGuest] = await tx.insert(guests).values({ firstName: firstName || guestName, lastName: lastName.join(" "), email, phone }).returning();
-      const [group] = await tx.insert(bookingGroups).values({ bookingReference: checkoutReference, guestName, email, phone, checkIn, checkOut, roomCount: roomTypeIds.length, adultCount: adults, childCount: children, source: "website", status: "pending_payment", holdExpiresAt, currencyCode: "NGN", roomSubtotal: subtotal.toFixed(2), discountTotal: "0.00", taxTotal: "0.00", additionalChargesTotal: "0.00", grandTotal: subtotal.toFixed(2) }).returning({ id: bookingGroups.id });
+      const [group] = await tx.insert(bookingGroups).values({ bookingReference: checkoutReference, guestName, email, phone, checkIn: groupCheckIn, checkOut: groupCheckOut, roomCount: roomTypeIds.length, adultCount: adults, childCount: children, source: "website", status: "pending_payment", holdExpiresAt, currencyCode: "NGN", roomSubtotal: subtotal.toFixed(2), discountTotal: "0.00", taxTotal: "0.00", additionalChargesTotal: "0.00", grandTotal: subtotal.toFixed(2) }).returning({ id: bookingGroups.id });
       const roomNumbers: string[] = [];
       let primaryBookingId = "";
       for (const roomType of selectedTypes) {
@@ -834,13 +849,14 @@ app.post("/checkout", async (c) => {
         }
         const roomRatesForType = prices.get(roomType.id)!;
         const roomTotal = roomRatesForType.reduce((sum, amount) => sum + amount, 0);
+        const visit = roomGuestsByType.get(roomType.id)!;
         const bookingReference = `RE-${crypto.randomUUID().replaceAll("-", "").slice(0, 16).toUpperCase()}`;
-        const [booking] = await tx.insert(bookings).values({ bookingGroupId: group.id, bookingReference, roomTypeId: roomType.id, guestName: roomGuest.name, email: roomGuest.email, phone: roomGuest.phone, checkIn, checkOut, roomCount: 1, adultCount: 1, childCount: 0, source: "website", status: "pending_payment", holdExpiresAt }).returning({ id: bookings.id });
+        const [booking] = await tx.insert(bookings).values({ bookingGroupId: group.id, bookingReference, roomTypeId: roomType.id, guestName: roomGuest.name, email: roomGuest.email, phone: roomGuest.phone, checkIn: visit.checkIn, checkOut: visit.checkOut, roomCount: 1, adultCount: roomGuest.adults, childCount: roomGuest.children, source: "website", status: "pending_payment", holdExpiresAt }).returning({ id: bookings.id });
         if (!primaryBookingId) primaryBookingId = booking.id;
-        await tx.insert(bookingRooms).values({ bookingId: booking.id, roomId: room.id, checkIn, checkOut, allocationStatus: "held" });
+        await tx.insert(bookingRooms).values({ bookingId: booking.id, roomId: room.id, checkIn: visit.checkIn, checkOut: visit.checkOut, allocationStatus: "held" });
         await tx.insert(bookingGuests).values({ bookingId: booking.id, guestId: bookingGuestProfile.id, guestRole: "primary" });
         await tx.insert(bookingFinancials).values({ bookingId: booking.id, currencyCode: roomType.currencyCode, roomSubtotal: roomTotal.toFixed(2), discountTotal: "0.00", taxTotal: "0.00", additionalChargesTotal: "0.00", grandTotal: roomTotal.toFixed(2), isFinalized: false });
-        await tx.insert(bookingPriceLines).values(roomRatesForType.map((amount, offset) => ({ bookingId: booking.id, chargeType: "room", description: `${roomType.name} nightly rate`, serviceDate: new Date(Date.parse(`${checkIn}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10), quantity: "1", unitAmount: amount.toFixed(2), lineTotal: amount.toFixed(2), currencyCode: roomType.currencyCode })));
+        await tx.insert(bookingPriceLines).values(roomRatesForType.map((amount, offset) => ({ bookingId: booking.id, chargeType: "room", description: `${roomType.name} nightly rate`, serviceDate: new Date(Date.parse(`${visit.checkIn}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10), quantity: "1", unitAmount: amount.toFixed(2), lineTotal: amount.toFixed(2), currencyCode: roomType.currencyCode })));
         await tx.insert(bookingStatusHistory).values({ bookingId: booking.id, newStatus: "pending_payment", reason: `Online checkout hold through ${holdExpiresAt.toISOString()}` });
       }
       const [payment] = await tx.insert(payments).values({ bookingId: primaryBookingId, bookingGroupId: group.id, paymentReference, gatewayConfigId: gateway.id, providerCode, amount: subtotal.toFixed(2), currencyCode: "NGN", method: "other", status: "pending" }).returning({ id: payments.id });
