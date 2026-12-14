@@ -413,7 +413,10 @@ export const paymentGatewayConfigs = pgTable("payment_gateway_configs", {
   updatedBy: uuid("updated_by").references(() => users.id, { onDelete: "set null" }),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (table) => [uniqueIndex("payment_gateway_provider_environment_unique").on(table.providerCode, table.environment)]);
+}, (table) => [
+  uniqueIndex("payment_gateway_provider_environment_unique").on(table.providerCode, table.environment),
+  check("payment_gateway_configs_check", sql`NOT ${table.isEnabled} OR (${table.providerCode} = 'globalpay' AND ${table.apiKeyCiphertext} IS NOT NULL AND ${table.apiKeyNonce} IS NOT NULL) OR (${table.providerCode} IN ('paystack', 'flutterwave') AND ${table.secretKeyCiphertext} IS NOT NULL AND ${table.secretKeyNonce} IS NOT NULL) OR (${table.providerCode} = 'monnify' AND ${table.apiKeyCiphertext} IS NOT NULL AND ${table.apiKeyNonce} IS NOT NULL AND ${table.secretKeyCiphertext} IS NOT NULL AND ${table.secretKeyNonce} IS NOT NULL AND NULLIF(btrim(${table.contractCode}), '') IS NOT NULL)`),
+]);
 
 export const payments = pgTable("payments", {
   id: uuid("id").defaultRandom().primaryKey(),

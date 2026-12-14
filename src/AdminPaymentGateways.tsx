@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { siteConfig } from "./config";
 import { paymentProviderBrand } from "./paymentProviderBrand";
 import type { AdminSessionUser } from "./AdminInventory";
+import AdminMenuBar from "./AdminMenuBar";
 import "./admin-payment-gateways.css";
 
 type ProviderCode = "paystack" | "flutterwave" | "globalpay" | "monnify";
@@ -56,8 +57,34 @@ export default function AdminPaymentGateways({ user, onSignOut }: { user: AdminS
     finally { setSaving(null); }
   }
 
+  async function setGatewayEnabled(provider: ProviderCode, isEnabled: boolean) {
+    const environment = forms[provider].environment;
+    const previousEnabled = gateways.find((gateway) => gateway.providerCode === provider && gateway.environment === environment)?.isEnabled ?? false;
+    setForms((current) => ({ ...current, [provider]: { ...current[provider], isEnabled } }));
+    setSaving(provider); setErrors((current) => ({ ...current, [provider]: "" })); setMessage("");
+    try {
+      const response = await fetch(`${siteConfig.apiBaseUrl}/admin/payment-gateways/${provider}`, {
+        method: "PUT", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          environment,
+          isEnabled,
+          ...(isEnabled ? { apiKey: forms[provider].apiKey, secretKey: forms[provider].secretKey, contractCode: forms[provider].contractCode } : {}),
+        }),
+      });
+      const result = await response.json() as { error?: string; message?: string };
+      if (!response.ok) throw new Error(result.error ?? `Gateway could not be ${isEnabled ? "enabled" : "disabled"}.`);
+      setForms((current) => ({ ...current, [provider]: { ...current[provider], isEnabled, apiKey: "", secretKey: "" } }));
+      setMessage(result.message ?? `${providers.find((item) => item.code === provider)?.name} ${isEnabled ? "enabled" : "disabled"} for ${environment}.`);
+      await load();
+    } catch (error) {
+      setForms((current) => ({ ...current, [provider]: { ...current[provider], isEnabled: previousEnabled } }));
+      setErrors((current) => ({ ...current, [provider]: error instanceof Error ? error.message : `Gateway could not be ${isEnabled ? "enabled" : "disabled"}.` }));
+    }
+    finally { setSaving(null); }
+  }
+
   return <main className="admin-shell">
-    <header className="admin-topbar"><a href="/admin/" className="admin-top-brand"><img src={`${siteConfig.assetsBaseUrl}/2026/05/regalempirelogo_nobg-255x255.webp`} alt="" /><span>REGAL EMPIRE <small>HOTEL OPERATIONS</small></span></a><div className="admin-top-user"><span className="admin-user-avatar">{user.firstName.slice(0, 1)}{user.lastName.slice(0, 1)}</span><span className="admin-user-name">{user.firstName} {user.lastName}<small>{user.isSuperAdministrator ? "SUPER ADMINISTRATOR" : user.roles.join(" · ").replaceAll("_", " ").toUpperCase()}</small></span><button type="button" onClick={onSignOut}>Sign out ↗</button></div></header>
+    <header className="admin-topbar"><a href="/admin/" className="admin-top-brand"><img src={`${siteConfig.assetsBaseUrl}/2026/05/regalempirelogo_nobg-255x255.webp`} alt="" /><span>REGAL EMPIRE <small>HOTEL OPERATIONS</small></span></a><div className="admin-top-user"><span className="admin-user-avatar">{user.firstName.slice(0, 1)}{user.lastName.slice(0, 1)}</span><span className="admin-user-name">{user.firstName} {user.lastName}<small>{user.isSuperAdministrator ? "SUPER ADMINISTRATOR" : user.roles.join(" · ").replaceAll("_", " ").toUpperCase()}</small></span><button type="button" onClick={onSignOut}>Sign out ↗</button></div></header><AdminMenuBar />
     <section className="gateway-admin-page"><a className="inventory-back-link" href="/admin/">← STAFF DASHBOARD</a><div className="gateway-admin-heading"><p className="admin-eyebrow">HOTEL FINANCE · SECURE SETTINGS</p><h1>Payment gateways</h1><p>Enable hotel payment providers for online checkout. Secret keys are encrypted at rest and never shown after saving.</p></div>
       {message && <p className="gateway-admin-message" role="status">{message}<button type="button" onClick={() => setMessage("")}>×</button></p>}
       {loading ? <div className="inventory-empty"><h3>Loading secure gateway settings…</h3></div> : <div className="gateway-admin-grid">{providers.map((provider) => {
@@ -69,13 +96,13 @@ export default function AdminPaymentGateways({ user, onSignOut }: { user: AdminS
             {["globalpay", "monnify"].includes(provider.code) && <label>API KEY<input type="password" autoComplete="new-password" value={form.apiKey} onChange={(event) => updateForm(provider.code, { apiKey: event.target.value })} placeholder={current?.hasApiKey ? "Saved securely · enter only to replace" : "Enter API key"} /></label>}
             {provider.code === "monnify" && <label>CONTRACT CODE<input value={form.contractCode || current?.contractCode || ""} onChange={(event) => updateForm(provider.code, { contractCode: event.target.value })} placeholder="Enter contract code" maxLength={80} /></label>}
             {provider.code !== "globalpay" && <label>SECRET KEY<input type="password" autoComplete="new-password" value={form.secretKey} onChange={(event) => updateForm(provider.code, { secretKey: event.target.value })} placeholder={current?.hasSecret ? "Saved securely · enter only to rotate" : "Enter secret key"} /></label>}
-            <label className="gateway-enable-toggle"><input type="checkbox" checked={form.isEnabled} onChange={(event) => updateForm(provider.code, { isEnabled: event.target.checked })} /><span>Enable this provider for guest checkout</span></label>
+            <label className="gateway-enable-toggle"><span className="gateway-enable-copy"><b>{form.isEnabled ? "Enabled for guest checkout" : "Disabled for guest checkout"}</b><small>{saving === provider.code ? "Updating gateway…" : "Switch on or off to update immediately"}</small></span><input className="gateway-switch" type="checkbox" role="switch" aria-label={`${form.isEnabled ? "Disable" : "Enable"} ${provider.name} for ${form.environment}`} checked={form.isEnabled} disabled={saving === provider.code} onChange={(event) => void setGatewayEnabled(provider.code, event.target.checked)} /></label>
             {errors[provider.code] && <p className="gateway-admin-error" role="alert">{errors[provider.code]}</p>}
             <button type="submit" className="inventory-primary-button" disabled={saving === provider.code}>{saving === provider.code ? "SAVING SECURE SETTINGS…" : "SAVE GATEWAY SETTINGS"}</button>
           </form>
         </article>;
       })}</div>}
-      <footer className="gateway-admin-foot"><span>Only providers marked enabled and configured appear as selectable payment options on checkout.</span><a href="/admin/bookings/">FRONT DESK RESERVATIONS ↗</a></footer>
+      <footer className="gateway-admin-foot"><span>Only providers marked enabled and configured appear as selectable payment options on checkout.</span><div><a href="/admin/refunds/">REFUND MANAGEMENT ↗</a><a href="/admin/bookings/">FRONT DESK RESERVATIONS ↗</a></div></footer>
     </section>
   </main>;
 }

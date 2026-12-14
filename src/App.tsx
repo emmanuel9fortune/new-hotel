@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import AdminApp from "./AdminApp";
-import { siteConfig } from "./config";
+import { applyPublicSiteSettings, applySiteAppearance, type RuntimeAppearance, siteConfig } from "./config";
 import { paymentProviderBrand } from "./paymentProviderBrand";
 
 type Room = {
@@ -19,13 +19,27 @@ type AvailabilityItem = { roomTypeId: string; roomTypeName: string; availableRoo
 type CartRoom = { id: string; name: string; priceNaira: number; maxGuests: number; sizeSqft: number | null; imageUrl: string; description: string; guest: StayGuest; checkIn: string; checkOut: string; adults: number; children: number };
 type SavedStaySearch = { checkIn: string; checkOut: string; adults: string; children: number };
 type StayGuest = { name: string; email: string; phone: string };
+type PendingCheckoutAttempt = { providerCode: string; paymentReference: string };
+type PublicHotelMedia = { id: string; mediaType: "hero" | "gallery"; url: string; altText: string; sortOrder: number };
 const staySearchStorageKey = "regal-empire-stay-search-v1";
 const stayCartStorageKey = "regal-empire-stay-cart-v1";
+const pendingCheckoutStorageKey = "regal-empire-pending-checkout-v1";
 function getSavedStaySearch(): SavedStaySearch | null {
   try { const value = localStorage.getItem(staySearchStorageKey); return value ? JSON.parse(value) as SavedStaySearch : null; } catch { return null; }
 }
 function getSavedStayCart(): CartRoom[] {
   try { const value = localStorage.getItem(stayCartStorageKey); const parsed = value ? JSON.parse(value) as CartRoom[] : []; const defaultStay = getSavedStaySearch() ?? { checkIn: toDateValue(new Date()), checkOut: toDateValue(shiftDate(new Date(), 1)), adults: "1", children: 0 }; return Array.isArray(parsed) ? [...new Map(parsed.map((room) => [room.id, { ...room, guest: room.guest ?? emptyGuest, checkIn: room.checkIn ?? defaultStay.checkIn, checkOut: room.checkOut ?? defaultStay.checkOut, adults: room.adults ?? Number(defaultStay.adults), children: room.children ?? defaultStay.children }])).values()] : []; } catch { return []; }
+}
+function getPendingCheckoutAttempt(): PendingCheckoutAttempt | null {
+  try {
+    const value = sessionStorage.getItem(pendingCheckoutStorageKey);
+    if (!value) return null;
+    const attempt = JSON.parse(value) as Partial<PendingCheckoutAttempt>;
+    return typeof attempt.providerCode === "string" && ["paystack", "flutterwave", "globalpay", "monnify"].includes(attempt.providerCode)
+      && typeof attempt.paymentReference === "string" && attempt.paymentReference.length > 0
+      ? { providerCode: attempt.providerCode, paymentReference: attempt.paymentReference }
+      : null;
+  } catch { return null; }
 }
 const emptyGuest: StayGuest = { name: "", email: "", phone: "" };
 
@@ -85,7 +99,6 @@ const roomPageAmenities = [
   ["✧", "Laundry Services", "Keep your wardrobe fresh during your stay."],
   ["☕", "Breakfast in Bed", "Start your morning with refreshments in your room."],
 ];
-const logo = `${imageBase}/2026/05/regalempirelogo_nobg-255x255.webp`;
 const toDateValue = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 const shiftDate = (date: Date, days: number) => { const next = new Date(date); next.setDate(next.getDate() + days); return next; };
 
@@ -102,6 +115,10 @@ function PublicSite() {
   const isStandalonePage = isRoomsPage || isFacilitiesPage || isRestaurantPage || isNewYorkerPage || isLavishRelaxationPage || isAboutPage || isContactPage || isGalleryPage || isCheckoutPage;
   const sectionHref = (id: string) => isStandalonePage ? `/#${id}` : `#${id}`;
   const [rooms, setRooms] = useState(fallbackRooms);
+  const [publicMedia, setPublicMedia] = useState<PublicHotelMedia[]>([]);
+  const [siteAppearance, setSiteAppearance] = useState<RuntimeAppearance>({ accentColor: "#b99a5e", darkColor: "#080808", seasonalDecorationsEnabled: false, seasonalTheme: "christmas" });
+  const [siteSettingsRevision, setSiteSettingsRevision] = useState(0);
+  const logo = siteConfig.hotel.logoUrl || `${imageBase}/2026/05/regalempirelogo_nobg-255x255.webp`;
   const [roomSlide, setRoomSlide] = useState(0);
   const [roomPhotoIndex, setRoomPhotoIndex] = useState(0);
   const [roomVideoOpen, setRoomVideoOpen] = useState(false);
@@ -143,7 +160,19 @@ function PublicSite() {
       document.head.appendChild(canonical);
     }
     canonical.href = new URL(window.location.pathname, `${siteConfig.siteUrl}/`).toString();
-  }, [isRoomsPage, isFacilitiesPage, isRestaurantPage, isNewYorkerPage, isLavishRelaxationPage, isAboutPage, isContactPage, isGalleryPage, isCheckoutPage]);
+  }, [isRoomsPage, isFacilitiesPage, isRestaurantPage, isNewYorkerPage, isLavishRelaxationPage, isAboutPage, isContactPage, isGalleryPage, isCheckoutPage, siteSettingsRevision]);
+
+  useEffect(() => {
+    fetch(`${siteConfig.apiBaseUrl}/site-settings`, { cache: "no-store" }).then(async (response) => {
+      if (!response.ok) return;
+      const result = await response.json() as { profile?: Parameters<typeof applyPublicSiteSettings>[0]; links?: Parameters<typeof applyPublicSiteSettings>[1]; appearance?: RuntimeAppearance; media?: PublicHotelMedia[] };
+      applyPublicSiteSettings(result.profile ?? null, result.links ?? null);
+      applySiteAppearance(result.appearance ?? null);
+      setSiteAppearance((current) => ({ ...current, ...(result.appearance ?? {}) }));
+      setPublicMedia(result.media ?? []);
+      setSiteSettingsRevision((revision) => revision + 1);
+    }).catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     fetch(`${siteConfig.apiBaseUrl}/rooms`).then(async (res) => {
@@ -339,6 +368,11 @@ function PublicSite() {
     }
   }
 
+  const heroVideo = publicMedia.find((item) => item.mediaType === "hero" && /\.(?:mp4|webm)(?:\?|$)/i.test(item.url));
+  const heroImage = publicMedia.find((item) => item.mediaType === "hero" && !/\.(?:mp4|webm)(?:\?|$)/i.test(item.url));
+  const heroMedia = heroVideo ?? heroImage;
+  const heroPoster = heroImage?.url ?? facilities[0].image;
+  const seasonMotif = siteAppearance.seasonalTheme === "christmas" ? ["🎄", "💡", "✨", "❤️", "🎄"] : siteAppearance.seasonalTheme === "easter" ? ["🐰", "🥚", "🌷", "🐣", "✿"] : siteAppearance.seasonalTheme === "salah" ? ["🌙", "🏮", "✨", "🕌", "🏮"] : siteAppearance.seasonalTheme === "valentines" ? ["❤️", "🌹", "💌", "💕", "🌹"] : ["🎭", "🎃", "🕸️", "🦇", "🎭"];
   return <>
     <div className={`contact-bar${menuOpen ? " is-hidden" : ""}${isCheckoutPage ? " checkout-contact-bar" : ""}`}><a href={siteConfig.links.maps} target="_blank" rel="noreferrer">{siteConfig.hotel.addressShort}</a><div className="contact-right"><a href={`tel:${siteConfig.hotel.primaryPhone}`}>TEL: {siteConfig.hotel.primaryPhoneDisplay}</a><a href={`tel:${siteConfig.hotel.secondaryPhone}`}>{siteConfig.hotel.secondaryPhoneDisplay}</a><div className="social-links"><a href={siteConfig.links.facebook} aria-label="Facebook" target="_blank" rel="noreferrer">f</a><a href={siteConfig.links.tiktok} aria-label="TikTok" target="_blank" rel="noreferrer">♪</a><a href={siteConfig.links.instagram} aria-label="Instagram" target="_blank" rel="noreferrer">◎</a></div></div></div>
     <header className={`site-header${scrolled ? " is-scrolled" : ""}${isCheckoutPage ? " checkout-header" : ""}`}>
@@ -382,11 +416,12 @@ function PublicSite() {
       </nav>
       {menuOpen && <button className="menu-shade" onClick={() => setMenuOpen(false)} aria-label="Close navigation" />}
     </header>
+    {siteAppearance.seasonalDecorationsEnabled && <div className={`seasonal-site-decoration seasonal-${siteAppearance.seasonalTheme ?? "christmas"}`} aria-hidden="true">{seasonMotif.map((symbol, index) => <span key={`${symbol}-${index}`}>{symbol}</span>)}</div>}
 
     <main>
-      {isCheckoutPage ? <CheckoutLandingPage /> : isAboutPage ? <AboutLandingPage /> : isContactPage ? <ContactLandingPage /> : isGalleryPage ? <GalleryLandingPage /> : isNewYorkerPage ? <NewYorkerLandingPage /> : isLavishRelaxationPage ? <LavishRelaxationLandingPage /> : isRestaurantPage ? <RestaurantLandingPage /> : isFacilitiesPage ? <FacilitiesLandingPage /> : isRoomsPage ? <RoomsLandingPage rooms={rooms} cartRoomIds={bookingCart.map((room) => room.id)} availability={availabilityByType} onBook={addRoomToCart} /> : <>
+      {isCheckoutPage ? <CheckoutLandingPage /> : isAboutPage ? <AboutLandingPage /> : isContactPage ? <ContactLandingPage /> : isGalleryPage ? <GalleryLandingPage media={publicMedia} /> : isNewYorkerPage ? <NewYorkerLandingPage /> : isLavishRelaxationPage ? <LavishRelaxationLandingPage /> : isRestaurantPage ? <RestaurantLandingPage /> : isFacilitiesPage ? <FacilitiesLandingPage /> : isRoomsPage ? <RoomsLandingPage rooms={rooms} cartRoomIds={bookingCart.map((room) => room.id)} availability={availabilityByType} onBook={addRoomToCart} /> : <>
       <section className="hero" id="home">
-        <video className="hero-video" autoPlay muted loop playsInline preload="auto" poster={facilities[0].image} aria-hidden="true"><source src={`${imageBase}/2026/07/homepage-video12.mp4`} type="video/mp4" /></video>
+        {heroVideo ? <video className="hero-video" autoPlay muted loop playsInline preload="metadata" poster={heroPoster} aria-hidden="true"><source src={heroVideo.url} type={heroVideo.url.toLowerCase().endsWith(".webm") ? "video/webm" : "video/mp4"} /></video> : heroMedia ? <img className="hero-video hero-image" src={heroPoster} alt="" /> : <video className="hero-video" autoPlay muted loop playsInline preload="auto" poster={heroPoster} aria-hidden="true"><source src={`${imageBase}/2026/07/homepage-video12.mp4`} type="video/mp4" /></video>}
         <div className="hero-video-shade" />
         <div className="hero-copy"><p className="hero-welcome">WELCOME TO REGAL EMPIRE LUXURY HOTEL</p><h1>Redefining Hospitality and Excellence Based Luxury</h1></div>
         <form className="availability" id="booking" ref={availabilityRef} onSubmit={checkAvailability}>
@@ -497,12 +532,31 @@ function CheckoutLandingPage() {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmedReference, setConfirmedReference] = useState("");
+  const [paymentReviewRequired, setPaymentReviewRequired] = useState(false);
+  const [verificationAttempt, setVerificationAttempt] = useState(0);
+  const [verificationPending, setVerificationPending] = useState(false);
+  const [pendingCheckoutAttempt, setPendingCheckoutAttempt] = useState<PendingCheckoutAttempt | null>(getPendingCheckoutAttempt);
+  const [abandonPayment, setAbandonPayment] = useState(() => (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type === "back_forward");
+  const verificationRequestKeys = useRef(new Set<string>());
   const nightsFor = (room: CartRoom) => Math.max(1, (Date.parse(`${room.checkOut}T00:00:00Z`) - Date.parse(`${room.checkIn}T00:00:00Z`)) / 86_400_000 || 1);
   const totalNights = cart.reduce((sum, room) => sum + nightsFor(room), 0);
   const total = cart.reduce((sum, room) => sum + Number(room.priceNaira) * nightsFor(room), 0);
   const totalAdults = cart.reduce((sum, room) => sum + room.adults, 0);
   const totalChildren = cart.reduce((sum, room) => sum + room.children, 0);
   const invalidRoomDetails = cart.some((room) => !room.checkIn || !room.checkOut || room.checkOut <= room.checkIn || room.adults < 1 || room.children < 0 || room.adults + room.children > room.maxGuests || !room.guest.name.trim() || !/^\S+@\S+\.\S+$/.test(room.guest.email) || !room.guest.phone.trim());
+  const returnQuery = new URLSearchParams(window.location.search);
+  const hasPaymentReturn = Boolean((returnQuery.get("gateway") && (returnQuery.get("reference") || returnQuery.get("tx_ref") || returnQuery.get("paymentReference"))) || pendingCheckoutAttempt);
+
+  useEffect(() => {
+    const restoreCheckoutOnBack = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      setBusy(false);
+      setAbandonPayment(true);
+      setVerificationAttempt((attempt) => attempt + 1);
+    };
+    window.addEventListener("pageshow", restoreCheckoutOnBack);
+    return () => window.removeEventListener("pageshow", restoreCheckoutOnBack);
+  }, []);
 
   useEffect(() => {
     fetch(`${siteConfig.apiBaseUrl}/payment-methods`).then(async (response) => {
@@ -516,30 +570,70 @@ function CheckoutLandingPage() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const gateway = params.get("gateway");
-    const paymentReference = params.get("reference") ?? params.get("tx_ref") ?? params.get("paymentReference");
+    const gateway = params.get("gateway") ?? pendingCheckoutAttempt?.providerCode ?? null;
+    const paymentReference = params.get("reference") ?? params.get("tx_ref") ?? params.get("paymentReference") ?? pendingCheckoutAttempt?.paymentReference ?? null;
     const providerReference = params.get("transaction_id") ?? params.get("transactionReference") ?? params.get("transRef") ?? "";
     if (!gateway || !paymentReference || confirmedReference) return;
+    const requestKey = `${gateway}:${paymentReference}:${verificationAttempt}:${abandonPayment ? "abandon" : "verify"}`;
+    if (verificationRequestKeys.current.has(requestKey)) return;
+    verificationRequestKeys.current.add(requestKey);
     setBusy(true);
-    setMessage("Verifying your payment securely…");
-    fetch(`${siteConfig.apiBaseUrl}/checkout/verify`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ providerCode: gateway, paymentReference, providerReference }) })
+    setVerificationPending(false);
+    setMessage(abandonPayment ? "Cancelling this checkout and releasing its room hold…" : "Verifying your payment securely…");
+    fetch(`${siteConfig.apiBaseUrl}/checkout/verify`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ providerCode: gateway, paymentReference, providerReference, abandon: abandonPayment }), signal: AbortSignal.timeout(20_000) })
       .then(async (response) => {
         const result = await response.json() as { status?: string; bookingReference?: string; message?: string; error?: string };
         if (!response.ok) throw new Error(result.error ?? "Payment status could not be verified.");
         if (result.status === "confirmed") {
+          setVerificationPending(false);
+          setPaymentReviewRequired(false);
+          window.history.replaceState(null, "", window.location.pathname);
           setConfirmedReference(result.bookingReference ?? "");
           setMessage(result.message ?? "Payment received. Your reservation is confirmed.");
           localStorage.removeItem(stayCartStorageKey);
+          sessionStorage.removeItem(pendingCheckoutStorageKey);
+          setPendingCheckoutAttempt(null);
           setCart([]);
-        } else setMessage(result.message ?? "Payment has not been confirmed yet. Your cart and room hold remain active for a short time.");
+        } else if (result.status === "review_required") {
+          setVerificationPending(false);
+          setPaymentReviewRequired(true);
+          window.history.replaceState(null, "", window.location.pathname);
+          setMessage(result.message ?? "Payment was received after the room hold ended. The room is not reserved; contact the hotel.");
+          sessionStorage.removeItem(pendingCheckoutStorageKey);
+          setPendingCheckoutAttempt(null);
+        } else if (result.status === "failed") {
+          setVerificationPending(false);
+          setPaymentReviewRequired(false);
+          setAbandonPayment(false);
+          window.history.replaceState(null, "", window.location.pathname);
+          setMessage(result.message ?? "Payment was not completed. The room hold has been released; you can try booking again.");
+          sessionStorage.removeItem(pendingCheckoutStorageKey);
+          setPendingCheckoutAttempt(null);
+        } else {
+          setVerificationPending(result.status === "pending");
+          setPaymentReviewRequired(false);
+          setMessage(result.message ?? (result.status === "failed" ? "Payment was not completed. Your room is not reserved." : "Payment is not confirmed yet. Your room is held temporarily, not reserved."));
+          if (result.status === "failed") {
+            sessionStorage.removeItem(pendingCheckoutStorageKey);
+            setPendingCheckoutAttempt(null);
+          }
+        }
       })
-      .catch((error) => setMessage(error instanceof Error ? error.message : "Payment status could not be verified."))
+      .catch((error) => {
+        setVerificationPending(true);
+        setMessage(error instanceof DOMException && ["AbortError", "TimeoutError"].includes(error.name) ? "Payment verification took too long. No reservation is confirmed; check the payment status again." : error instanceof Error ? error.message : "Payment status could not be verified.");
+      })
       .finally(() => setBusy(false));
-  }, [confirmedReference]);
+  }, [confirmedReference, verificationAttempt, pendingCheckoutAttempt, abandonPayment]);
 
   async function beginCheckout() {
     if (!cart.length || !selectedMethod || invalidRoomDetails) return;
     const primaryGuest = cart[0].guest;
+    // The server supersedes any prior pending hold for this guest when it creates the new one.
+    // Clear the browser's old callback reference so a previous gateway attempt cannot be resumed.
+    sessionStorage.removeItem(pendingCheckoutStorageKey);
+    setPendingCheckoutAttempt(null);
+    window.history.replaceState(null, "", window.location.pathname);
     setBusy(true);
     setMessage("Securing your selected rooms and preparing checkout…");
     try {
@@ -547,8 +641,13 @@ function CheckoutLandingPage() {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ guestName: primaryGuest.name, email: primaryGuest.email, phone: primaryGuest.phone, roomGuests: cart.map((room) => ({ roomTypeId: room.id, ...room.guest, checkIn: room.checkIn, checkOut: room.checkOut, adults: room.adults, children: room.children })), adults: totalAdults, children: totalChildren, roomTypeIds: cart.map((room) => room.id), providerCode: selectedMethod, idempotencyKey: crypto.randomUUID() }),
       });
-      const result = await response.json() as { checkoutUrl?: string; bookingReference?: string; error?: string };
+      const result = await response.json() as { checkoutUrl?: string; bookingReference?: string; paymentReference?: string; error?: string };
       if (!response.ok || !result.checkoutUrl) throw new Error(result.error ?? "Secure payment checkout could not be started.");
+      if (result.paymentReference) {
+        const attempt = { providerCode: selectedMethod, paymentReference: result.paymentReference };
+        sessionStorage.setItem(pendingCheckoutStorageKey, JSON.stringify(attempt));
+        setPendingCheckoutAttempt(attempt);
+      }
       window.location.assign(result.checkoutUrl);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Secure payment checkout could not be started. Your cart is unchanged.");
@@ -595,7 +694,7 @@ function CheckoutLandingPage() {
           {cart.length ? <div className="checkout-cart-list">{cart.map((room, index) => { const roomNights = nightsFor(room); const roomSubtotal = Number(room.priceNaira) * roomNights; return <div className="checkout-room-package" key={room.id}><article className="checkout-cart-room"><img src={room.imageUrl} alt={room.name} /><div><span>ROOM {String(index + 1).padStart(2, "0")}</span><h3>{room.name}</h3><p>{room.sizeSqft ? `${room.sizeSqft.toLocaleString("en-NG")} ft² · ` : ""}{roomNights} night{roomNights === 1 ? "" : "s"}</p><p>{room.checkIn} → {room.checkOut} · {room.adults} adult{room.adults === 1 ? "" : "s"} · {room.children} child{room.children === 1 ? "" : "ren"}</p><div className="checkout-cart-room-price"><span>₦{Number(room.priceNaira).toLocaleString("en-NG")} × {roomNights} night{roomNights === 1 ? "" : "s"}</span><b>ROOM SUBTOTAL · ₦{roomSubtotal.toLocaleString("en-NG")}</b></div></div><button type="button" onClick={() => removeRoom(room.id)} aria-label={`Remove ${room.name} from your cart`}>REMOVE</button></article><div className="checkout-room-guest"><div className="checkout-room-guest-title"><span>THIS ROOM’S GUEST &amp; VISITING DETAILS</span><b>{room.name}</b></div><div className="checkout-stay-grid checkout-room-dates"><label>CHECK IN<input type="date" required min={toDateValue(new Date())} value={room.checkIn} onChange={(event) => updateRoomDates(room.id, "checkIn", event.target.value)} /></label><label>CHECK OUT<input type="date" required min={toDateValue(shiftDate(new Date(`${room.checkIn}T00:00:00`), 1))} value={room.checkOut} onChange={(event) => updateRoomDates(room.id, "checkOut", event.target.value)} /></label></div><div className="checkout-stay-grid checkout-room-dates"><label>ADULTS<input type="number" required min="1" max={room.maxGuests} value={room.adults} onChange={(event) => updateRoomParty(room.id, "adults", Number(event.target.value))} /></label><label>CHILDREN<input type="number" required min="0" max={room.maxGuests} value={room.children} onChange={(event) => updateRoomParty(room.id, "children", Number(event.target.value))} /></label></div><div className="checkout-guest-grid"><label>FULL NAME<input autoComplete="name" required value={room.guest.name} onChange={(event) => updateRoomGuest(room.id, "name", event.target.value)} /></label><label>EMAIL ADDRESS<input type="email" autoComplete="email" required value={room.guest.email} onChange={(event) => updateRoomGuest(room.id, "email", event.target.value)} /></label><label>PHONE NUMBER<input type="tel" autoComplete="tel" required value={room.guest.phone} onChange={(event) => updateRoomGuest(room.id, "phone", event.target.value)} /></label></div></div></div>; })}</div> : <div className="checkout-cart-empty"><span>⌂</span><h3>Your stay is empty</h3><p>Choose an available room to begin. Add another room from a different room type before checking out.</p><a href="/rooms/">EXPLORE ROOMS <span>↗</span></a></div>}
         </section>
       </div>
-      <aside className="checkout-page-summary"><p className="section-kicker">PAYMENT METHOD</p><h2>Choose how to pay.</h2><p className="checkout-payment-intro">Select a secure payment provider. Only gateways enabled by the hotel are available.</p><div className="checkout-payment-methods">{methods.map((method) => <label key={method.code} style={{ "--provider-color": paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.color ?? "#ab8e58", "--provider-tint": paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.tint ?? "#fff" } as React.CSSProperties} className={`provider-${method.code} ${method.available ? "is-enabled" : "is-disabled"}${selectedMethod === method.code ? " is-selected" : ""}`}><input type="radio" name="paymentMethod" value={method.code} disabled={!method.available || busy || Boolean(confirmedReference)} checked={selectedMethod === method.code} onChange={() => setSelectedMethod(method.code)} /><span className="payment-provider-mark"><img src={paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.logo} alt={`${method.name} logo`} /></span><span><b>{method.name}</b><small>{method.available ? "Secure online payment" : "Not enabled yet"}</small></span><i>{method.available ? "○" : "—"}</i></label>)}</div>{methods.length > 0 && !methods.some((method) => method.available) && <p className="checkout-gateway-notice">Online payment is not configured yet. Payment providers will appear here when enabled by the hotel administrator.</p>}<div className="checkout-summary-divider" /><div className="checkout-summary-line"><span>{cart.length} room{cart.length === 1 ? "" : "s"} · {totalNights} room-night{totalNights === 1 ? "" : "s"}</span><b>₦{total.toLocaleString("en-NG")}</b></div><div className="checkout-summary-total"><span>Estimated total</span><b>₦{total.toLocaleString("en-NG")}</b></div><p className="checkout-summary-foot">Rooms are held briefly while you pay. Your reservation is confirmed when the selected provider verifies payment.</p><button className="checkout-pay-button" type="button" disabled={!cart.length || cart.some((room) => !room.checkIn || !room.checkOut || room.checkOut <= room.checkIn || !room.guest.name.trim() || !/^\S+@\S+\.\S+$/.test(room.guest.email) || !room.guest.phone.trim()) || !selectedMethod || !methods.find((method) => method.code === selectedMethod)?.available || busy || Boolean(confirmedReference)} onClick={() => void beginCheckout()}>{busy ? "PREPARING SECURE CHECKOUT…" : selectedMethod ? `CONTINUE WITH ${methods.find((method) => method.code === selectedMethod)?.name?.toUpperCase()}` : "SELECT A PAYMENT METHOD"}<span>↗</span></button>{message && <p className="checkout-gateway-notice" role="status">{message}</p>}</aside>
+      <aside className="checkout-page-summary"><p className="section-kicker">PAYMENT METHOD</p><h2>Choose how to pay.</h2><p className="checkout-payment-intro">Select a secure payment provider. Only gateways enabled by the hotel are available.</p><div className="checkout-payment-methods">{methods.map((method) => <label key={method.code} style={{ "--provider-color": paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.color ?? "#ab8e58", "--provider-tint": paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.tint ?? "#fff" } as React.CSSProperties} className={`provider-${method.code} ${method.available ? "is-enabled" : "is-disabled"}${selectedMethod === method.code ? " is-selected" : ""}`}><input type="radio" name="paymentMethod" value={method.code} disabled={!method.available || busy || Boolean(confirmedReference)} checked={selectedMethod === method.code} onChange={() => setSelectedMethod(method.code)} /><span className="payment-provider-mark"><img src={paymentProviderBrand[method.code as keyof typeof paymentProviderBrand]?.logo} alt={`${method.name} logo`} /></span><span><b>{method.name}</b><small>{method.available ? "Secure online payment" : "Not enabled yet"}</small></span><i>{method.available ? "○" : "—"}</i></label>)}</div>{methods.length > 0 && !methods.some((method) => method.available) && <p className="checkout-gateway-notice">Online payment is not configured yet. Payment providers will appear here when enabled by the hotel administrator.</p>}<div className="checkout-summary-divider" /><div className="checkout-summary-line"><span>{cart.length} room{cart.length === 1 ? "" : "s"} · {totalNights} room-night{totalNights === 1 ? "" : "s"}</span><b>₦{total.toLocaleString("en-NG")}</b></div><div className="checkout-summary-total"><span>Estimated total</span><b>₦{total.toLocaleString("en-NG")}</b></div><p className="checkout-summary-foot">Rooms are held briefly while you pay. Your reservation is confirmed when the selected provider verifies payment.</p><button className="checkout-pay-button" type="button" disabled={!cart.length || cart.some((room) => !room.checkIn || !room.checkOut || room.checkOut <= room.checkIn || !room.guest.name.trim() || !/^\S+@\S+\.\S+$/.test(room.guest.email) || !room.guest.phone.trim()) || !selectedMethod || !methods.find((method) => method.code === selectedMethod)?.available || busy || Boolean(confirmedReference) || paymentReviewRequired || verificationPending} onClick={() => void beginCheckout()}>{busy ? "PREPARING SECURE CHECKOUT…" : selectedMethod ? `CONTINUE WITH ${methods.find((method) => method.code === selectedMethod)?.name?.toUpperCase()}` : "SELECT A PAYMENT METHOD"}<span>↗</span></button>{message && <p className="checkout-gateway-notice" role="status">{message}</p>}{hasPaymentReturn && verificationPending && !busy && !confirmedReference && <button type="button" className="checkout-verify-button" onClick={() => setVerificationAttempt((attempt) => attempt + 1)}>CHECK PAYMENT STATUS</button>}</aside>
     </div>
   </section>;
 }
@@ -641,7 +740,7 @@ function ContactLandingPage() {
   </div>;
 }
 
-function GalleryLandingPage() {
+function GalleryLandingPage({ media = [] }: { media?: PublicHotelMedia[] }) {
   const galleryItems = [
     { title: "A grand welcome", category: "The Hotel", image: `${imageBase}/2026/07/Lobby-e1783618203973-780x644.webp` },
     { title: "A sanctuary of comfort", category: "Rooms & Suites", image: `${imageBase}/2023/05/IMG_1535-scaled.webp` },
@@ -659,6 +758,7 @@ function GalleryLandingPage() {
     { title: "Okomu National Park", category: "Around Edo", image: `${imageBase}/2026/07/1-3-600x900.webp` },
     { title: "A relaxing retreat", category: "Pool & Wellness", image: `${imageBase}/2023/05/IMG_1509-1200x900.webp` },
     { title: "Benin National Museum", category: "Around Edo", image: `${imageBase}/2026/07/3-1-600x900.webp` },
+    ...media.filter((item) => item.mediaType === "gallery").map((item) => ({ title: item.altText || "Regal Empire", category: "The Hotel", image: item.url })),
   ];
   const categories = ["All", "The Hotel", "Rooms & Suites", "Dining", "Pool & Wellness", "Around Edo"];
   const [activeCategory, setActiveCategory] = useState("All");
@@ -671,7 +771,7 @@ function GalleryLandingPage() {
   }, [activeImage]);
   const visibleImages = activeCategory === "All" ? galleryItems : galleryItems.filter((item) => item.category === activeCategory);
   return <div className="gallery-page">
-    <section className="company-hero gallery-hero" style={{ backgroundImage: `linear-gradient(90deg,rgba(5,5,5,.76),rgba(5,5,5,.18)),linear-gradient(0deg,rgba(5,5,5,.42),transparent 58%),url(${imageBase}/2026/05/OFI0804-370x247.webp)` }}><div className="company-hero-copy"><p className="section-kicker">A CLOSER LOOK AT REGALEMPIRE</p><h1>Moments worth<br /><em>remembering.</em></h1><p>Explore the spaces, details, and experiences that make a stay with us special.</p><a className="company-hero-link" href="#gallery-grid">EXPLORE THE GALLERY <span>↓</span></a></div><span className="company-hero-caption">THE REGALEMPIRE EXPERIENCE</span></section>
+    <section className="company-hero gallery-hero" style={{ backgroundImage: `linear-gradient(90deg,rgba(5,5,5,.76),rgba(5,5,5,.18)),linear-gradient(0deg,rgba(5,5,5,.42),transparent 58%),url(${media.find((item) => item.mediaType === "hero" && !/\.(?:mp4|webm)(?:\?|$)/i.test(item.url))?.url ?? `${imageBase}/2026/05/OFI0804-370x247.webp`})` }}><div className="company-hero-copy"><p className="section-kicker">A CLOSER LOOK AT REGALEMPIRE</p><h1>Moments worth<br /><em>remembering.</em></h1><p>Explore the spaces, details, and experiences that make a stay with us special.</p><a className="company-hero-link" href="#gallery-grid">EXPLORE THE GALLERY <span>↓</span></a></div><span className="company-hero-caption">THE REGALEMPIRE EXPERIENCE</span></section>
     <section className="gallery-content" id="gallery-grid"><div className="gallery-heading"><p className="section-kicker">THE HOTEL · THE ROOMS · THE MOMENTS</p><h2>A glimpse of <em>Regal Empire.</em></h2></div><div className="gallery-filters" aria-label="Filter gallery images">{categories.map((category) => <button type="button" key={category} className={activeCategory === category ? "is-active" : ""} aria-pressed={activeCategory === category} onClick={() => setActiveCategory(category)}>{category}</button>)}</div><div className="gallery-masonry">{visibleImages.map((item, index) => <button type="button" className="gallery-tile" key={`${item.title}-${index}`} onClick={() => setActiveImage(item)} aria-label={`View photo: ${item.title}`}><img src={item.image} alt={item.title} loading="lazy" /><span><small>{item.category}</small><b>{item.title}</b><i>↗</i></span></button>)}</div></section>
     {activeImage && <div className="gallery-lightbox" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setActiveImage(null); }}><section role="dialog" aria-modal="true" aria-label={activeImage.title}><button type="button" onClick={() => setActiveImage(null)} aria-label="Close image">×</button><img src={activeImage.image} alt={activeImage.title} /><div><span>{activeImage.category}</span><h2>{activeImage.title}</h2></div></section></div>}
   </div>;

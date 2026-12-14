@@ -1,8 +1,14 @@
-import { FormEvent, useEffect, useState } from "react";
+import { Fragment, FormEvent, useEffect, useState } from "react";
 import { siteConfig } from "./config";
 import AdminInventory from "./AdminInventory";
 import AdminReservations from "./AdminReservations";
 import AdminPaymentGateways from "./AdminPaymentGateways";
+import AdminRefunds from "./AdminRefunds";
+import AdminGuests from "./AdminGuests";
+import AdminOperations from "./AdminOperations";
+import AdminSiteSettings from "./AdminSiteSettings";
+import AdminFinance from "./AdminFinance";
+import AdminMenuBar from "./AdminMenuBar";
 import "./admin.css";
 
 type SessionUser = {
@@ -15,6 +21,7 @@ type SessionUser = {
   permissions: string[];
 };
 type SessionResponse = { authenticated?: boolean; user?: SessionUser; error?: string; field?: "email" | "password" | "account" };
+type OverviewFinance = { summary: Array<{ currencyCode: string; grossRevenue: string; refunds: string; netRevenue: string; successfulPayments: number }>; pendingRefunds: number; failedPayments: number; error?: string };
 
 const adminModules = [
   ["01", "Room inventory", "Physical rooms, room types, pricing and daily availability"],
@@ -22,7 +29,9 @@ const adminModules = [
   ["03", "Guests", "Guest profiles, stay history and contact details"],
   ["04", "Payments", "Gateway settings, transactions and refund records"],
   ["05", "Hotel operations", "Housekeeping tasks, maintenance and staff access"],
-  ["06", "Site settings", "Hotel profile, media and public site information"],
+  ["07", "Refund management", "Process refunds manually and record verified outcomes"],
+  ["08", "Finance & analytics", "Revenue, completed refunds, payment trends and financial follow-up"],
+  ["09", "Site settings", "Hotel profile, media and public site information"],
 ];
 
 export default function AdminApp() {
@@ -35,6 +44,7 @@ export default function AdminApp() {
   const [passwordError, setPasswordError] = useState("");
   const [busy, setBusy] = useState(false);
   const [formMessage, setFormMessage] = useState("");
+  const [overviewFinance, setOverviewFinance] = useState<OverviewFinance | null>(null);
 
   async function loadSession() {
     setLoading(true);
@@ -51,6 +61,17 @@ export default function AdminApp() {
   }
 
   useEffect(() => { void loadSession(); }, []);
+
+  useEffect(() => {
+    if (!session) { setOverviewFinance(null); return; }
+    let active = true;
+    fetch(`${siteConfig.apiBaseUrl}/admin/finance/analytics?period=30d`, { credentials: "same-origin", cache: "no-store" })
+      .then(async (response) => {
+        const result = await response.json() as OverviewFinance;
+        if (response.ok && active) setOverviewFinance(result);
+      }).catch(() => undefined);
+    return () => { active = false; };
+  }, [session?.id]);
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -135,6 +156,11 @@ export default function AdminApp() {
     return <AdminInventory user={session} onSignOut={() => void signOut()} signingOut={busy} />;
   }
   if (window.location.pathname.startsWith("/admin/bookings")) return <AdminReservations user={session} onSignOut={() => void signOut()} />;
+  if (window.location.pathname.startsWith("/admin/guests")) return <AdminGuests user={session} onSignOut={() => void signOut()} />;
+  if (window.location.pathname.startsWith("/admin/operations")) return <AdminOperations user={session} onSignOut={() => void signOut()} />;
+  if (window.location.pathname.startsWith("/admin/settings")) return <AdminSiteSettings user={session} onSignOut={() => void signOut()} />;
+  if (window.location.pathname.startsWith("/admin/finance")) return <AdminFinance user={session} onSignOut={() => void signOut()} />;
+  if (window.location.pathname.startsWith("/admin/refunds")) return <AdminRefunds user={session} onSignOut={() => void signOut()} />;
   if (window.location.pathname.startsWith("/admin/payments")) return <AdminPaymentGateways user={session} onSignOut={() => void signOut()} />;
 
   return <main className="admin-shell">
@@ -142,10 +168,17 @@ export default function AdminApp() {
       <a href="/" className="admin-top-brand"><img src={`${siteConfig.assetsBaseUrl}/2026/05/regalempirelogo_nobg-255x255.webp`} alt="" /><span>REGAL EMPIRE <small>HOTEL OPERATIONS</small></span></a>
       <div className="admin-top-user"><span className="admin-user-avatar">{session.firstName.slice(0, 1)}{session.lastName.slice(0, 1)}</span><span className="admin-user-name">{session.firstName} {session.lastName}<small>{session.isSuperAdministrator ? "SUPER ADMINISTRATOR" : session.roles.join(" · ").replaceAll("_", " ").toUpperCase()}</small></span><button type="button" onClick={() => void signOut()} disabled={busy}>Sign out ↗</button></div>
     </header>
+    <AdminMenuBar />
     <section className="admin-dashboard">
       <p className="admin-eyebrow">HOTEL MANAGEMENT · AUCHI, EDO STATE</p>
       <div className="admin-dashboard-heading"><div><h1>Good day, {session.firstName}.</h1><p>Your secure staff portal is ready. Choose an operational area to continue.</p></div><span className="admin-secure-badge"><i /> ACCOUNT SECURE</span></div>
-      <div className="admin-module-grid">{adminModules.map(([number, title, description]) => number === "01" || number === "02" || number === "04" ? <a className="admin-module-link" href={number === "01" ? "/admin/inventory/" : number === "02" ? "/admin/bookings/" : "/admin/payments/"} key={number}><article className="admin-module-card"><span className="admin-module-number">{number}</span><div><h2>{title}</h2><p>{description}</p></div><span className="admin-module-arrow">↗</span><small>{number === "01" ? "MANAGE INVENTORY" : number === "02" ? "MANAGE RESERVATIONS" : "CONFIGURE PAYMENT GATEWAYS"}</small></article></a> : <article className="admin-module-card" key={number}><span className="admin-module-number">{number}</span><div><h2>{title}</h2><p>{description}</p></div><span className="admin-module-arrow">↗</span><small>SETUP IN PROGRESS</small></article>)}</div>
+      {overviewFinance && <section className="admin-overview-finance"><div className="admin-overview-finance-head"><div><p className="admin-eyebrow">FINANCE SNAPSHOT · LAST 30 DAYS</p><h2>Hotel performance</h2></div><a href="/admin/finance/">VIEW FULL ANALYTICS ↗</a></div><div className="admin-overview-finance-grid">{(() => { const summary = overviewFinance.summary.find((item) => item.currencyCode === "NGN") ?? overviewFinance.summary[0]; const currency = summary?.currencyCode ?? "NGN"; const amount = (value: string | number) => `${currency} ${Number(value).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; return <><article><span>GROSS PAYMENTS</span><b>{amount(summary?.grossRevenue ?? 0)}</b><small>{summary?.successfulPayments ?? 0} successful payments</small></article><article><span>COMPLETED REFUNDS</span><b>{amount(summary?.refunds ?? 0)}</b><small>Transfers verified by staff</small></article><article><span>NET RECEIPTS</span><b>{amount(summary?.netRevenue ?? 0)}</b><small>Payments less completed refunds</small></article><a href="/admin/refunds/"><span>PENDING REFUNDS</span><b>{overviewFinance.pendingRefunds}</b><small>Requests awaiting follow-up ↗</small></a></>; })()}</div><p className="admin-overview-finance-foot">Failed payment attempts: {overviewFinance.failedPayments} <span>·</span> Figures include verified payment and refund records.</p></section>}
+      <div className="admin-module-grid">{adminModules.map(([number, title, description]) => {
+        const routes: Record<string, [string, string]> = { "01": ["/admin/inventory/", "MANAGE INVENTORY"], "02": ["/admin/bookings/", "MANAGE RESERVATIONS"], "03": ["/admin/guests/", "MANAGE GUEST PROFILES"], "04": ["/admin/payments/", "CONFIGURE PAYMENT GATEWAYS"], "05": ["/admin/operations/", "MANAGE HOTEL OPERATIONS"], "07": ["/admin/refunds/", "MANAGE REFUNDS"], "08": ["/admin/finance/", "VIEW FINANCIAL ANALYTICS"], "09": ["/admin/settings/", "EDIT HOTEL PROFILE & SITE LINKS"] };
+        const route = routes[number];
+        const card = <article className="admin-module-card"><span className="admin-module-number">{number}</span><div><h2>{title}</h2><p>{description}</p></div><span className="admin-module-arrow">↗</span><small>{route?.[1] ?? "SETUP IN PROGRESS"}</small></article>;
+        return route ? <a className="admin-module-link" href={route[0]} key={number}>{card}</a> : <Fragment key={number}>{card}</Fragment>;
+      })}</div>
       <footer className="admin-dashboard-foot"><span>REGAL EMPIRE LUXURY HOTEL</span><span>{session.email}</span></footer>
     </section>
   </main>;

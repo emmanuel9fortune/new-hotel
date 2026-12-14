@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { siteConfig } from "./config";
 import "./admin-inventory.css";
+import AdminMenuBar from "./AdminMenuBar";
 
 export type AdminSessionUser = {
   id: string; email: string; firstName: string; lastName: string;
@@ -280,7 +281,7 @@ export default function AdminInventory({ user, onSignOut, signingOut }: Props) {
     <header className="admin-topbar">
       <a href="/" className="admin-top-brand"><img src={siteConfig.assetsBaseUrl + "/2026/05/regalempirelogo_nobg-255x255.webp"} alt="" /><span>REGAL EMPIRE <small>HOTEL OPERATIONS</small></span></a>
       <div className="admin-top-user"><span className="admin-user-avatar">{user.firstName.slice(0, 1)}{user.lastName.slice(0, 1)}</span><span className="admin-user-name">{user.firstName} {user.lastName}<small>{user.isSuperAdministrator ? "SUPER ADMINISTRATOR" : user.roles.join(" · ").replaceAll("_", " ").toUpperCase()}</small></span><button type="button" onClick={onSignOut} disabled={signingOut}>Sign out ↗</button></div>
-    </header>
+    </header><AdminMenuBar />
     <section className="inventory-page">
       <a href="/admin/" className="inventory-back-link">← BACK TO OVERVIEW</a>
       <div className="inventory-heading"><div><p className="admin-eyebrow">HOTEL OPERATIONS · INVENTORY</p><h1>Rooms &amp; room types</h1><p>Manage the hotel’s room categories and physical room list.</p></div>{canManage && <button className="inventory-primary-button" type="button" onClick={() => tab === "rooms" ? editRoom(null) : editType(null)}>＋ {tab === "rooms" ? "ADD A ROOM" : "ADD ROOM TYPE"}</button>}</div>

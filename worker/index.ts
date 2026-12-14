@@ -1,9 +1,9 @@
 import { Hono, type Context } from "hono";
-import { and, eq, gt, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { getDb } from "./db/client";
 import {
-  auditLogs, authSessions, bookingFinancials, bookingGuests, bookingPriceLines, bookingStatusHistory, bookings,
-  bookingGroups, bookingRooms, guests, paymentGatewayConfigs, paymentTransactions, payments, permissions, ratePlans, rolePermissions, roomImages, roomRates, roomStatusHistory, roomTypes as roomTypesTable, rooms, roles, userRoles, users,
+  auditLogs, authSessions, bookingCancellations, bookingFinancials, bookingGuests, bookingPriceLines, bookingStatusHistory, bookings,
+  bookingGroups, bookingRooms, guests, hotelMedia, hotelProfile, housekeepingTasks, maintenanceRequests, paymentGatewayConfigs, paymentTransactions, payments, permissions, ratePlans, refunds, rolePermissions, roomImages, roomRates, roomStatusHistory, roomTypes as roomTypesTable, rooms, roles, siteSettings, staff, userRoles, users,
 } from "./db/schema";
 import { hashOpaqueToken, newOpaqueToken, verifyPasswordOrDummy } from "./auth/crypto";
 import { readSessionCookie, resolveSessionPrincipal, SESSION_DURATION_SECONDS, sessionCookie } from "./auth/session";
@@ -41,7 +41,7 @@ async function staffAccess(c: Context<{ Bindings: Env }>, permissionKey: string)
 const isUuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 const roomOperationalStatuses = ["operational", "out_of_service", "maintenance"] as const;
 const roomHousekeepingStatuses = ["clean", "dirty", "in_progress", "inspected"] as const;
-const imageMimeTypes: Record<string, string> = { jpg: "image/jpeg", png: "image/png", webp: "image/webp" };
+const imageMimeTypes: Record<string, string> = { jpg: "image/jpeg", png: "image/png", webp: "image/webp", mp4: "video/mp4", webm: "video/webm" };
 function isValidRoomTypeImageUrl(value: string) {
   if (!value) return true;
   if (/^\/api\/media\/room-types\/[0-9a-f-]{36}\.(?:jpg|png|webp)$/.test(value)) return true;
@@ -52,6 +52,130 @@ function isValidRoomTypeImageUrl(value: string) {
 }
 
 app.get("/health", (c) => c.json({ status: "ok", service: "regal-empire-api" }));
+
+app.get("/site-settings", async (c) => {
+  try {
+    const db = getDb(c.env.HYPERDRIVE.connectionString);
+    const [profile] = await db.select().from(hotelProfile).where(eq(hotelProfile.id, 1)).limit(1);
+    const [links] = await db.select({ value: siteSettings.value }).from(siteSettings).where(eq(siteSettings.key, "public_links")).limit(1);
+    const [appearance] = await db.select({ value: siteSettings.value }).from(siteSettings).where(eq(siteSettings.key, "site_appearance")).limit(1);
+    const media = await db.select({ id: hotelMedia.id, mediaType: hotelMedia.mediaType, url: hotelMedia.url, altText: hotelMedia.altText, sortOrder: hotelMedia.sortOrder })
+      .from(hotelMedia).where(eq(hotelMedia.isActive, true)).orderBy(hotelMedia.sortOrder);
+    return c.json({ profile: profile ?? null, links: links?.value ?? {}, appearance: appearance?.value ?? {}, media });
+  } catch (error) {
+    console.error("Public site settings load failed", error);
+    return c.json({ error: "Public site settings are temporarily unavailable." }, 503);
+  }
+});
+
+app.get("/admin/site-settings", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "settings.manage");
+  if (!access.principal) return c.json({ error: "Sign in to manage site settings." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage site settings." }, 403);
+  try {
+    const [profile] = await access.db.select().from(hotelProfile).where(eq(hotelProfile.id, 1)).limit(1);
+    const [links] = await access.db.select({ value: siteSettings.value, updatedAt: siteSettings.updatedAt }).from(siteSettings).where(eq(siteSettings.key, "public_links")).limit(1);
+    const [appearance] = await access.db.select({ value: siteSettings.value, updatedAt: siteSettings.updatedAt }).from(siteSettings).where(eq(siteSettings.key, "site_appearance")).limit(1);
+    const media = await access.db.select().from(hotelMedia).orderBy(hotelMedia.mediaType, hotelMedia.sortOrder, hotelMedia.createdAt);
+    return c.json({ profile: profile ?? null, links: links?.value ?? {}, appearance: appearance?.value ?? {}, settingsUpdatedAt: links?.updatedAt ?? null, media });
+  } catch (error) {
+    console.error("Admin site settings load failed", error);
+    return c.json({ error: "Site settings are temporarily unavailable." }, 503);
+  }
+});
+
+app.patch("/admin/site-settings", async (c) => {
+  const access = await staffAccess(c, "settings.manage");
+  if (!access.principal) return c.json({ error: "Sign in to save site settings." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to save site settings." }, 403);
+  const body = await c.req.raw.clone().json().catch(() => null) as Record<string, unknown> | null;
+  const profile = body?.profile as Record<string, unknown> | null;
+  const links = body?.links as Record<string, unknown> | null;
+  const appearanceInput = body?.appearance as Record<string, unknown> | null;
+  const stringField = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  if (!profile || !links || !appearanceInput) return c.json({ error: "Hotel profile, public links, and appearance are required." }, 400);
+  const values = {
+    name: stringField(profile.name), slug: stringField(profile.slug).toLowerCase(), description: stringField(profile.description),
+    addressLine1: stringField(profile.addressLine1), addressLine2: stringField(profile.addressLine2) || null,
+    city: stringField(profile.city), region: stringField(profile.region), postalCode: stringField(profile.postalCode) || null,
+    countryCode: stringField(profile.countryCode).toUpperCase(), timezone: stringField(profile.timezone), currencyCode: stringField(profile.currencyCode).toUpperCase(),
+    email: stringField(profile.email) || null, phone: stringField(profile.phone) || null,
+    websiteUrl: stringField(profile.websiteUrl) || null, logoUrl: stringField(profile.logoUrl) || null,
+  };
+  const linkValues = Object.fromEntries(["maps", "mapEmbed", "facebook", "instagram", "tiktok", "privacy", "cancellation", "terms", "refunds"].map((key) => [key, stringField(links[key])]));
+  const appearance = {
+    accentColor: stringField(appearanceInput.accentColor), darkColor: stringField(appearanceInput.darkColor),
+    seasonalDecorationsEnabled: appearanceInput.seasonalDecorationsEnabled === true,
+    seasonalTheme: stringField(appearanceInput.seasonalTheme),
+  };
+  const safeWebUrl = (value: string) => { try { const url = new URL(value); return url.protocol === "https:" && !url.username && !url.password; } catch { return false; } };
+  const safeLogoUrl = (value: string) => safeWebUrl(value) || /^\/api\/media\/site\/[0-9a-f-]{36}\.(?:jpg|png|webp)$/i.test(value);
+  if (values.name.length < 2 || values.name.length > 160 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(values.slug) || values.slug.length > 180
+    || values.description.length > 8000 || !values.addressLine1 || values.addressLine1.length > 200 || values.addressLine2 && values.addressLine2.length > 200
+    || !values.city || values.city.length > 120 || !values.region || values.region.length > 120 || values.postalCode && values.postalCode.length > 20
+    || !/^[A-Z]{2}$/.test(values.countryCode) || values.timezone.length < 3 || values.timezone.length > 64 || !/^[A-Z]{3}$/.test(values.currencyCode)
+    || values.email && (!/^\S+@\S+\.\S+$/.test(values.email) || values.email.length > 254) || values.phone && values.phone.length > 32
+    || values.websiteUrl && !safeWebUrl(values.websiteUrl) || values.logoUrl && !safeLogoUrl(values.logoUrl)
+    || Object.values(linkValues).some((value) => value.length > 1000 || (value && !safeWebUrl(value)))
+    || !/^#[0-9a-f]{6}$/i.test(appearance.accentColor) || !/^#[0-9a-f]{6}$/i.test(appearance.darkColor)
+    || !["christmas", "easter", "salah", "valentines", "halloween"].includes(appearance.seasonalTheme)) return c.json({ error: "Check the hotel details, public links, colors, and seasonal appearance." }, 400);
+  try {
+    await access.db.transaction(async (tx) => {
+      await tx.update(hotelProfile).set({ ...values, updatedAt: new Date() }).where(eq(hotelProfile.id, 1));
+      await tx.insert(siteSettings).values({ key: "public_links", value: linkValues, updatedBy: access.principal!.userId, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: siteSettings.key, set: { value: linkValues, updatedBy: access.principal!.userId, updatedAt: new Date() } });
+      await tx.insert(siteSettings).values({ key: "site_appearance", value: appearance, updatedBy: access.principal!.userId, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: siteSettings.key, set: { value: appearance, updatedBy: access.principal!.userId, updatedAt: new Date() } });
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "site_settings.updated", entityType: "hotel_profile", afterData: { name: values.name, slug: values.slug, websiteUrl: values.websiteUrl } });
+    });
+    return c.json({ message: "Hotel profile and public links saved." });
+  } catch (error) {
+    console.error("Site settings save failed", error);
+    return c.json({ error: "Site settings could not be saved." }, 503);
+  }
+});
+
+app.post("/admin/site-media", async (c) => {
+  const access = await staffAccess(c, "settings.manage");
+  if (!access.principal) return c.json({ error: "Sign in to add site media." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage site media." }, 403);
+  const body = await c.req.raw.clone().json().catch(() => null) as Record<string, unknown> | null;
+  const mediaType = body?.mediaType;
+  const url = typeof body?.url === "string" ? body.url.trim() : "";
+  const altText = typeof body?.altText === "string" ? body.altText.trim() : "";
+  const sortOrder = Number(body?.sortOrder ?? 0);
+  if (!(["hero", "gallery"].includes(String(mediaType))) || !/^\/api\/media\/site\/[0-9a-f-]{36}\.(?:jpg|png|webp|mp4|webm)$/.test(url)
+    || altText.length > 500 || !Number.isInteger(sortOrder) || sortOrder < 0 || sortOrder > 10000) return c.json({ error: "Choose a valid uploaded image, media type, alt text, and order." }, 400);
+  try {
+    const [item] = await access.db.insert(hotelMedia).values({ mediaType: mediaType as string, url, altText, sortOrder }).returning({ id: hotelMedia.id });
+    await access.db.insert(auditLogs).values({ actorUserId: access.principal.userId, action: "site_media.created", entityType: "hotel_media", entityId: item.id, afterData: { mediaType, url, sortOrder } });
+    return c.json({ id: item.id, message: "Site image added." }, 201);
+  } catch (error) {
+    console.error("Site media creation failed", error);
+    return c.json({ error: "Site image could not be saved." }, 503);
+  }
+});
+
+app.delete("/admin/site-media/:id", async (c) => {
+  const access = await staffAccess(c, "settings.manage");
+  if (!access.principal) return c.json({ error: "Sign in to remove site media." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage site media." }, 403);
+  const mediaId = c.req.param("id");
+  if (!isUuid(mediaId)) return c.json({ error: "Invalid site image." }, 400);
+  try {
+    const [item] = await access.db.delete(hotelMedia).where(eq(hotelMedia.id, mediaId)).returning({ url: hotelMedia.url });
+    if (!item) return c.json({ error: "Site image not found." }, 404);
+    if (item.url.startsWith("/api/media/site/")) {
+      try { await c.env.MEDIA_BUCKET.delete(item.url.replace("/api/media/", "")); } catch (error) { console.error("Site image object cleanup failed", error); }
+    }
+    await access.db.insert(auditLogs).values({ actorUserId: access.principal.userId, action: "site_media.deleted", entityType: "hotel_media", entityId: mediaId });
+    return c.json({ message: "Site image removed." });
+  } catch (error) {
+    console.error("Site media removal failed", error);
+    return c.json({ error: "Site image could not be removed." }, 503);
+  }
+});
 
 app.get("/payment-methods", async (c) => {
   try {
@@ -129,14 +253,16 @@ app.put("/admin/payment-gateways/:providerCode", async (c) => {
       ? await access.db.update(paymentGatewayConfigs).set(values).where(eq(paymentGatewayConfigs.id, existing.id)).returning({ id: paymentGatewayConfigs.id, providerCode: paymentGatewayConfigs.providerCode, environment: paymentGatewayConfigs.environment, isEnabled: paymentGatewayConfigs.isEnabled, credentialStatus: paymentGatewayConfigs.credentialStatus })
       : await access.db.insert(paymentGatewayConfigs).values({ providerCode, environment, displayOrder: ["paystack", "flutterwave", "globalpay", "monnify"].indexOf(providerCode) + 1, ...values }).returning({ id: paymentGatewayConfigs.id, providerCode: paymentGatewayConfigs.providerCode, environment: paymentGatewayConfigs.environment, isEnabled: paymentGatewayConfigs.isEnabled, credentialStatus: paymentGatewayConfigs.credentialStatus });
     await access.db.insert(auditLogs).values({ actorUserId: access.principal.userId, action: "payment_gateway.updated", entityType: "payment_gateway", entityId: saved.id, afterData: { providerCode, environment, isEnabled, credentialsRotated: Boolean(secretParts || apiParts) } });
-    return c.json({ gateway: saved, message: `${providerCode} ${isEnabled ? "enabled" : "saved"} for ${environment}.` });
+    const gatewayName: Record<string, string> = { paystack: "Paystack", flutterwave: "Flutterwave", globalpay: "GlobalPay", monnify: "Monnify" };
+    return c.json({ gateway: saved, message: `${gatewayName[providerCode]} ${isEnabled ? "enabled" : "disabled"} for ${environment}.` });
   } catch (error) {
     console.error("Payment gateway settings update failed", error);
     return c.json({ error: "Payment gateway settings could not be saved." }, 503);
   }
 });
 
-type GatewayJson = { data?: Record<string, unknown>; responseBody?: Record<string, unknown>; responseCode?: string; requestSuccessful?: boolean; responseDescription?: string; status?: string; message?: string; reference?: string; authorization_url?: string; link?: string; checkoutUrl?: string; transactionReference?: string; paymentReference?: string };
+type GatewayJson = { data?: Record<string, unknown>; responseBody?: Record<string, unknown>; responseCode?: string; requestSuccessful?: boolean; isSuccessful?: boolean; error?: unknown; successMessage?: string; responseDescription?: string; status?: string | boolean; message?: string; reference?: string; authorization_url?: string; link?: string; checkoutUrl?: string; transactionReference?: string; paymentReference?: string };
+const gatewayRequest = (input: string, init: RequestInit = {}) => fetch(input, { ...init, signal: AbortSignal.timeout(15_000) });
 function paymentApiBase(providerCode: string, environment: string) {
   const test = environment !== "live";
   if (providerCode === "paystack") return "https://api.paystack.co";
@@ -147,7 +273,7 @@ function paymentApiBase(providerCode: string, environment: string) {
 }
 
 async function monnifyAccessToken(baseUrl: string, apiKey: string, secretKey: string) {
-  const response = await fetch(`${baseUrl}/api/v1/auth/login`, { method: "POST", headers: { Authorization: `Basic ${btoa(`${apiKey}:${secretKey}`)}`, "Content-Type": "application/json" } });
+  const response = await gatewayRequest(`${baseUrl}/api/v1/auth/login`, { method: "POST", headers: { Authorization: `Basic ${btoa(`${apiKey}:${secretKey}`)}`, "Content-Type": "application/json" } });
   const result = await response.json() as { requestSuccessful?: boolean; responseBody?: { accessToken?: string } };
   if (!response.ok || !result.requestSuccessful || !result.responseBody?.accessToken) throw new Error("The Monnify credentials could not authorize a payment.");
   return result.responseBody.accessToken;
@@ -157,19 +283,20 @@ async function initializeHostedPayment(providerCode: string, environment: string
   const baseUrl = paymentApiBase(providerCode, environment);
   let response: Response;
   if (providerCode === "paystack") {
-    response = await fetch(`${baseUrl}/transaction/initialize`, { method: "POST", headers: { Authorization: `Bearer ${secretKey}`, "Content-Type": "application/json" }, body: JSON.stringify({ email, amount: String(Math.round(amount * 100)), currency, reference: paymentReference, callback_url: callbackUrl, metadata: { booking_reference: paymentReference } }) });
+    response = await gatewayRequest(`${baseUrl}/transaction/initialize`, { method: "POST", headers: { Authorization: `Bearer ${secretKey}`, "Content-Type": "application/json" }, body: JSON.stringify({ email, amount: String(Math.round(amount * 100)), currency, reference: paymentReference, callback_url: callbackUrl, metadata: { booking_reference: paymentReference } }) });
   } else if (providerCode === "flutterwave") {
     const [firstName, ...rest] = guestName.split(/\s+/);
-    response = await fetch(`${baseUrl}/payments`, { method: "POST", headers: { Authorization: `Bearer ${secretKey}`, "Content-Type": "application/json" }, body: JSON.stringify({ tx_ref: paymentReference, amount, currency, redirect_url: callbackUrl, customer: { email, name: guestName, phonenumber: phone }, meta: { booking_reference: paymentReference }, customizations: { title: "Regal Empire Luxury Hotel", description: `Hotel reservation ${paymentReference}` }, ...(firstName ? { customer: { email, name: guestName, phonenumber: phone, firstname: firstName, lastname: rest.join(" ") } } : {}) }) });
+    response = await gatewayRequest(`${baseUrl}/payments`, { method: "POST", headers: { Authorization: `Bearer ${secretKey}`, "Content-Type": "application/json" }, body: JSON.stringify({ tx_ref: paymentReference, amount, currency, redirect_url: callbackUrl, customer: { email, name: guestName, phonenumber: phone }, meta: { booking_reference: paymentReference }, customizations: { title: "Regal Empire Luxury Hotel", description: `Hotel reservation ${paymentReference}` }, ...(firstName ? { customer: { email, name: guestName, phonenumber: phone, firstname: firstName, lastname: rest.join(" ") } } : {}) }) });
   } else if (providerCode === "globalpay") {
     const [firstName, ...rest] = guestName.split(/\s+/);
-    response = await fetch(`${baseUrl}/paymentgateway/generate-payment-link`, { method: "POST", headers: { apikey: publicKey || secretKey, language: "en", "Content-Type": "application/json" }, body: JSON.stringify({ amount, merchantTransactionReference: paymentReference, redirectUrl: callbackUrl, firstName, lastName: rest.join(" "), currency, phoneNumber: phone, emailAddress: email }) });
+    response = await gatewayRequest(`${baseUrl}/paymentgateway/generate-payment-link`, { method: "POST", headers: { apikey: publicKey || secretKey, language: "en", "Content-Type": "application/json" }, body: JSON.stringify({ amount, merchantTransactionReference: paymentReference, redirectUrl: callbackUrl, customer: { firstName, lastName: rest.join(" "), currency, phoneNumber: phone, emailAddress: email } }) });
   } else {
     const token = await monnifyAccessToken(baseUrl, publicKey, secretKey);
-    response = await fetch(`${baseUrl}/api/v1/merchant/transactions/init-transaction`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ amount, customerName: guestName, customerEmail: email, paymentReference, paymentDescription: `Regal Empire hotel reservation ${paymentReference}`, currencyCode: currency, contractCode: contractCode || publicKey, redirectUrl: callbackUrl, paymentMethods: ["CARD", "ACCOUNT_TRANSFER"] }) });
+    response = await gatewayRequest(`${baseUrl}/api/v1/merchant/transactions/init-transaction`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ amount, customerName: guestName, customerEmail: email, paymentReference, paymentDescription: `Regal Empire hotel reservation ${paymentReference}`, currencyCode: currency, contractCode: contractCode || publicKey, redirectUrl: callbackUrl, paymentMethods: ["CARD", "ACCOUNT_TRANSFER"] }) });
   }
   const result = await response.json().catch(() => ({})) as GatewayJson;
-  if (!response.ok) throw new Error(typeof result.message === "string" ? result.message : "The selected payment gateway could not start checkout.");
+  const gatewayError = typeof result.error === "string" ? result.error : typeof result.message === "string" ? result.message : typeof result.responseDescription === "string" ? result.responseDescription : "The selected payment gateway could not start checkout.";
+  if (!response.ok || providerCode === "globalpay" && result.isSuccessful === false) throw new Error(gatewayError);
   const rawPayload = result.data ?? result.responseBody ?? result;
   const payload = (Array.isArray(rawPayload) ? rawPayload[0] ?? {} : rawPayload) as Record<string, unknown>;
   const checkoutUrl = [payload.authorization_url, payload.link, payload.checkoutUrl].find((value): value is string => typeof value === "string" && /^https:\/\//.test(value));
@@ -182,15 +309,15 @@ async function verifyHostedPayment(providerCode: string, environment: string, pu
   const baseUrl = paymentApiBase(providerCode, environment);
   let response: Response;
   if (providerCode === "paystack") {
-    response = await fetch(`${baseUrl}/transaction/verify/${encodeURIComponent(merchantReference)}`, { headers: { Authorization: `Bearer ${secretKey}` } });
+    response = await gatewayRequest(`${baseUrl}/transaction/verify/${encodeURIComponent(merchantReference)}`, { headers: { Authorization: `Bearer ${secretKey}` } });
   } else if (providerCode === "flutterwave") {
     if (!/^\d+$/.test(providerReference)) throw new Error("Flutterwave did not return a valid transaction ID.");
-    response = await fetch(`${baseUrl}/transactions/${encodeURIComponent(providerReference)}/verify`, { headers: { Authorization: `Bearer ${secretKey}` } });
+    response = await gatewayRequest(`${baseUrl}/transactions/${encodeURIComponent(providerReference)}/verify`, { headers: { Authorization: `Bearer ${secretKey}` } });
   } else if (providerCode === "globalpay") {
-    response = await fetch(`${baseUrl}/paymentgateway/query-single-transaction-by-merchant-reference/${encodeURIComponent(merchantReference)}`, { method: "GET", headers: { apikey: publicKey || secretKey, transactionreference: providerReference || merchantReference } });
+    response = await gatewayRequest(`${baseUrl}/paymentgateway/query-single-transaction-by-merchant-reference/${encodeURIComponent(merchantReference)}`, { method: "GET", headers: { apikey: publicKey || secretKey, transactionreference: providerReference || merchantReference } });
   } else {
     const token = await monnifyAccessToken(baseUrl, publicKey, secretKey);
-    response = await fetch(`${baseUrl}/api/v2/transactions/${encodeURIComponent(providerReference)}?paymentReference=${encodeURIComponent(merchantReference)}`, { headers: { Authorization: `Bearer ${token}` } });
+    response = await gatewayRequest(`${baseUrl}/api/v2/transactions/${encodeURIComponent(providerReference)}?paymentReference=${encodeURIComponent(merchantReference)}`, { headers: { Authorization: `Bearer ${token}` } });
   }
   const result = await response.json().catch(() => ({})) as GatewayJson;
   if (!response.ok) throw new Error("Payment status could not be verified with the gateway.");
@@ -205,24 +332,39 @@ async function verifyHostedPayment(providerCode: string, environment: string, pu
     && (providerCode === "paystack" ? receivedAmount === Math.round(amount * 100) : Math.abs(receivedAmount - amount) < 0.01)
     && receivedCurrency === currency.toUpperCase()
     && (receivedReference === merchantReference || providerCode === "globalpay");
-  return { paid, response: result, providerTransactionReference: String(payload.id ?? payload.transactionReference ?? payload.transRef ?? providerReference ?? "") };
+  const failed = ["failed", "failure", "cancelled", "canceled", "abandoned", "expired", "declined", "reversed"].includes(status);
+  return { paid, failed: !paid && failed, response: result, providerTransactionReference: String(payload.id ?? payload.transactionReference ?? payload.transRef ?? providerReference ?? "") };
 }
 
 app.get("/media/:category/:filename", async (c) => {
   const category = c.req.param("category");
   const filename = c.req.param("filename");
-  if (!/^(?:room-types|rooms)$/.test(category) || !/^[0-9a-f-]{36}\.(?:jpg|png|webp)$/.test(filename)) return c.json({ error: "Image not found." }, 404);
+  if (!/^(?:room-types|rooms|site)$/.test(category) || !/^[0-9a-f-]{36}\.(?:jpg|png|webp|mp4|webm)$/.test(filename)) return c.json({ error: "Media not found." }, 404);
   const key = `${category}/${filename}`;
   try {
     const object = await c.env.MEDIA_BUCKET.get(key);
-    if (!object) return c.json({ error: "Image not found." }, 404);
-    c.header("Cache-Control", "public, max-age=31536000, immutable");
-    c.header("ETag", object.httpEtag);
+    if (!object) return c.json({ error: "Media not found." }, 404);
     const extension = filename.slice(filename.lastIndexOf(".") + 1);
-    return new Response(object.body, { headers: { "Content-Type": imageMimeTypes[extension], "Cache-Control": "public, max-age=31536000, immutable", ETag: object.httpEtag, "X-Content-Type-Options": "nosniff" } });
+    const headers = new Headers({ "Content-Type": imageMimeTypes[extension], "Cache-Control": "public, max-age=31536000, immutable", ETag: object.httpEtag, "X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes" });
+    const requestedRange = c.req.header("range");
+    if ((extension === "mp4" || extension === "webm") && requestedRange) {
+      const match = /^bytes=(\d+)-(\d*)$/.exec(requestedRange);
+      if (!match) { headers.set("Content-Range", `bytes */${object.size}`); return new Response(null, { status: 416, headers }); }
+      const start = Number(match[1]);
+      const end = match[2] ? Math.min(Number(match[2]), object.size - 1) : object.size - 1;
+      if (start >= object.size || end < start) { headers.set("Content-Range", `bytes */${object.size}`); return new Response(null, { status: 416, headers }); }
+      const length = end - start + 1;
+      const rangedObject = await c.env.MEDIA_BUCKET.get(key, { range: { offset: start, length } });
+      if (!rangedObject) return c.json({ error: "Media not found." }, 404);
+      headers.set("Content-Range", `bytes ${start}-${end}/${object.size}`);
+      headers.set("Content-Length", String(length));
+      return new Response(rangedObject.body, { status: 206, headers });
+    }
+    headers.set("Content-Length", String(object.size));
+    return new Response(object.body, { headers });
   } catch (error) {
-    console.error("Room image load failed", error);
-    return c.json({ error: "Image storage is temporarily unavailable." }, 503);
+    console.error("Site media load failed", error);
+    return c.json({ error: "Media storage is temporarily unavailable." }, 503);
   }
 });
 
@@ -231,16 +373,27 @@ app.post("/admin/media/:category", async (c) => {
   if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
   const contentType = c.req.header("content-type")?.toLowerCase() ?? "";
   const category = c.req.param("category");
-  if (category !== "rooms" && category !== "room-types") return c.json({ error: "Choose a valid image category." }, 400);
-  const mimeToExtension: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
-  const extension = mimeToExtension[contentType.split(";")[0].trim()];
+  if (category !== "rooms" && category !== "room-types" && category !== "site") return c.json({ error: "Choose a valid image category." }, 400);
+  const mimeToExtension: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", ...(category === "site" ? { "video/mp4": "mp4", "video/webm": "webm" } : {}) };
+  const mimeType = contentType.split(";")[0].trim();
+  const extension = mimeToExtension[mimeType];
   const contentLength = Number(c.req.header("content-length") ?? 0);
-  if (!extension) return c.json({ error: "Upload a JPEG, PNG, or WebP image." }, 415);
-  if (contentLength > 8 * 1024 * 1024) return c.json({ error: "Images must be 8 MB or smaller." }, 413);
+  const isVideo = extension === "mp4" || extension === "webm";
+  const maximumBytes = isVideo ? 90 * 1024 * 1024 : 8 * 1024 * 1024;
+  if (!extension) return c.json({ error: category === "site" ? "Upload an MP4, WebM, JPEG, PNG, or WebP file." : "Upload a JPEG, PNG, or WebP image." }, 415);
+  if (isVideo && (!contentLength || contentLength > maximumBytes)) return c.json({ error: "Hero videos must be under 90 MB." }, 413);
+  if (!isVideo && contentLength > maximumBytes) return c.json({ error: "Images must be 8 MB or smaller." }, 413);
   try {
-    const access = await staffAccess(c, "rooms.manage");
-    if (!access.principal) return c.json({ error: "Sign in to upload room images." }, 401);
-    if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to upload room images." }, 403);
+    const access = await staffAccess(c, category === "site" ? "settings.manage" : "rooms.manage");
+    if (!access.principal) return c.json({ error: "Sign in to upload hotel images." }, 401);
+    if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to upload hotel images." }, 403);
+    const key = `${category}/${crypto.randomUUID()}.${extension}`;
+    if (isVideo) {
+      const stream = c.req.raw.body;
+      if (!stream) return c.json({ error: "Choose a video to upload." }, 400);
+      await c.env.MEDIA_BUCKET.put(key, stream, { httpMetadata: { contentType: mimeType, cacheControl: "public, max-age=31536000, immutable" } });
+      return c.json({ imageUrl: `/api/media/${key}` }, 201);
+    }
     const reader = c.req.raw.body?.getReader();
     if (!reader) return c.json({ error: "Choose an image to upload." }, 400);
     const chunks: Uint8Array[] = [];
@@ -263,7 +416,6 @@ app.post("/admin/media/:category", async (c) => {
     const png = extension === "png" && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
     const webp = extension === "webp" && String.fromCharCode(...bytes.slice(0, 4)) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP";
     if (!jpeg && !png && !webp) return c.json({ error: "The file contents do not match a supported image type." }, 415);
-    const key = `${category}/${crypto.randomUUID()}.${extension}`;
     await c.env.MEDIA_BUCKET.put(key, bytes, { httpMetadata: { contentType: contentType.split(";")[0].trim(), cacheControl: "public, max-age=31536000, immutable" } });
     return c.json({ imageUrl: `/api/media/${key}` }, 201);
   } catch (error) {
@@ -786,6 +938,20 @@ app.post("/checkout", async (c) => {
         if (childBookings.length) await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now }).where(and(inArray(bookingRooms.bookingId, childBookings.map((booking) => booking.id)), eq(bookingRooms.allocationStatus, "held")));
         await tx.update(bookingGroups).set({ status: "expired", updatedAt: now }).where(inArray(bookingGroups.id, expiredIds));
       }
+      // A fresh checkout from this guest supersedes their earlier pending checkout holds.
+      // Keep the payment attempt rows for reconciliation if a gateway settles late.
+      const previousGroups = await tx.select({ id: bookingGroups.id }).from(bookingGroups)
+        .where(and(eq(bookingGroups.status, "pending_payment"), sql`lower(${bookingGroups.email}) = lower(${email})`))
+        .for("update");
+      if (previousGroups.length) {
+        const previousGroupIds = previousGroups.map((group) => group.id);
+        const previousBookings = await tx.select({ id: bookings.id }).from(bookings)
+          .where(and(inArray(bookings.bookingGroupId, previousGroupIds), inArray(bookings.status, ["pending_payment", "hold"])));
+        if (previousBookings.length) await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now })
+          .where(and(inArray(bookingRooms.bookingId, previousBookings.map((booking) => booking.id)), eq(bookingRooms.allocationStatus, "held")));
+        await tx.update(bookingGroups).set({ status: "expired", holdExpiresAt: null, updatedAt: now })
+          .where(inArray(bookingGroups.id, previousGroupIds));
+      }
       const selectedTypes = await tx.select().from(roomTypesTable).where(and(eq(roomTypesTable.isBookable, true), inArray(roomTypesTable.id, roomTypeIds)));
       if (selectedTypes.length !== roomTypeIds.length) throw Object.assign(new Error("One or more selected room types are no longer bookable."), { code: "INVALID_ROOM" });
       const guestLimitRoom = selectedTypes.find((roomType) => {
@@ -804,7 +970,14 @@ app.post("/checkout", async (c) => {
           && (!["hold", "pending_payment"].includes(allocation.status) || Boolean(allocation.holdExpiresAt && allocation.holdExpiresAt.getTime() > now.getTime()))
           && (allocation.allocationStatus === "checked_in" || allocation.checkOut > visit.checkIn && allocation.checkIn < visit.checkOut)));
       }).filter((room) => room !== undefined);
-      if (assigned.length !== roomTypeIds.length) throw Object.assign(new Error("A selected room was just booked. Return to rooms and choose another option."), { code: "NO_AVAILABILITY" });
+      if (assigned.length !== roomTypeIds.length) {
+        const unavailableTypeId = roomTypeIds.find((roomTypeId) => !assigned.some((room) => room.roomTypeId === roomTypeId));
+        const unavailableType = selectedTypes.find((roomType) => roomType.id === unavailableTypeId);
+        const visit = unavailableTypeId ? roomGuestsByType.get(unavailableTypeId) : undefined;
+        const roomLabel = unavailableType?.name ?? "One selected room";
+        const stayLabel = visit ? ` for ${visit.checkIn} to ${visit.checkOut}` : " for those dates";
+        throw Object.assign(new Error(`${roomLabel} is unavailable${stayLabel}. It may already be reserved or held for another checkout. Choose different dates or another room type.`), { code: "NO_AVAILABILITY" });
+      }
 
       const prices = new Map<string, number[]>();
       const standard = await tx.select({ id: ratePlans.id }).from(ratePlans).where(eq(ratePlans.code, "standard")).limit(1);
@@ -882,6 +1055,11 @@ app.post("/checkout", async (c) => {
     }
     if (["INVALID_ROOM", "CAPACITY", "NO_AVAILABILITY", "PRICE"].includes((error as { code?: string }).code ?? "")) return c.json({ error: (error as Error).message }, (error as { code?: string }).code === "NO_AVAILABILITY" ? 409 : 400);
     console.error("Checkout initialization failed", error);
+    const failureMessage = error instanceof Error ? error.message : String(error);
+    if (/network connection failed|failed to fetch|network error|socket/i.test(failureMessage)) {
+      const providerName: Record<string, string> = { paystack: "Paystack", flutterwave: "Flutterwave", globalpay: "GlobalPay", monnify: "Monnify" };
+      return c.json({ error: `The local server could not connect to ${providerName[providerCode] ?? "the payment gateway"}. No payment was started; please try again when server network access is available.` }, 503);
+    }
     return c.json({ error: "Secure checkout could not be started. Your cart is unchanged; please try again." }, 503);
   }
 });
@@ -891,36 +1069,132 @@ app.post("/checkout/verify", async (c) => {
   const providerCode = typeof body?.providerCode === "string" ? body.providerCode : "";
   const paymentReference = typeof body?.paymentReference === "string" ? body.paymentReference : "";
   const providerReference = typeof body?.providerReference === "string" ? body.providerReference : "";
+  const abandon = body?.abandon === true;
   if (!paymentReference || !["paystack", "flutterwave", "globalpay", "monnify"].includes(providerCode)) return c.json({ error: "Payment reference is invalid." }, 400);
   const db = getDb(c.env.HYPERDRIVE.connectionString);
+  let checkoutContext: { paymentId: string; bookingGroupId: string } | null = null;
   try {
     const [payment] = await db.select({ paymentId: payments.id, groupId: payments.bookingGroupId, amount: payments.amount, currency: payments.currencyCode, reference: payments.paymentReference, provider: payments.providerCode, gatewayId: payments.gatewayConfigId, status: payments.status })
       .from(payments).where(eq(payments.paymentReference, paymentReference)).limit(1);
     if (!payment || !payment.groupId || payment.provider !== providerCode) return c.json({ error: "Checkout payment could not be found." }, 404);
     const bookingGroupId = payment.groupId;
-    if (payment.status === "successful") return c.json({ status: "confirmed", bookingReference: (await db.select({ reference: bookingGroups.bookingReference }).from(bookingGroups).where(eq(bookingGroups.id, payment.groupId)).limit(1))[0]?.reference });
+    checkoutContext = { paymentId: payment.paymentId, bookingGroupId };
+    if (payment.status === "successful") {
+      const [group] = await db.select({ status: bookingGroups.status, reference: bookingGroups.bookingReference }).from(bookingGroups).where(eq(bookingGroups.id, bookingGroupId)).limit(1);
+      return group?.status === "confirmed"
+        ? c.json({ status: "confirmed", bookingReference: group.reference })
+        : c.json({ status: "review_required", message: "Payment was received after the room hold ended. The room is not reserved; contact the hotel to resolve the payment." }, 200);
+    }
     const [gateway] = payment.gatewayId ? await db.select().from(paymentGatewayConfigs).where(eq(paymentGatewayConfigs.id, payment.gatewayId)).limit(1) : [];
-    if (!gateway || (providerCode !== "globalpay" && (!gateway.secretKeyCiphertext || !gateway.secretKeyNonce)) || (["globalpay", "monnify"].includes(providerCode) && (!gateway.apiKeyCiphertext || !gateway.apiKeyNonce))) return c.json({ error: "Payment verification is unavailable." }, 503);
+    if (!gateway || (providerCode !== "globalpay" && (!gateway.secretKeyCiphertext || !gateway.secretKeyNonce)) || (["globalpay", "monnify"].includes(providerCode) && (!gateway.apiKeyCiphertext || !gateway.apiKeyNonce))) {
+      if (abandon) throw new Error("Payment gateway verification is unavailable during checkout cancellation.");
+      return c.json({ error: "Payment verification is unavailable." }, 503);
+    }
     const secretKey = gateway.secretKeyCiphertext && gateway.secretKeyNonce ? await decryptGatewayCredential(gateway.secretKeyCiphertext, gateway.secretKeyNonce, c.env.PAYMENT_CONFIG_KEK) : "";
     const apiKey = gateway.apiKeyCiphertext && gateway.apiKeyNonce ? await decryptGatewayCredential(gateway.apiKeyCiphertext, gateway.apiKeyNonce, c.env.PAYMENT_CONFIG_KEK) : "";
     const [attempt] = await db.select().from(paymentTransactions).where(eq(paymentTransactions.paymentId, payment.paymentId)).orderBy(sql`${paymentTransactions.createdAt} DESC`).limit(1);
     const gatewayReference = providerReference || attempt?.providerTransactionReference || paymentReference;
     const verified = await verifyHostedPayment(providerCode, gateway.environment, apiKey, secretKey, gatewayReference, paymentReference, Number(payment.amount), payment.currency.trim());
-    if (!verified.paid) return c.json({ status: "pending", message: "We haven’t received a confirmed payment yet. Your room hold remains active briefly while you complete payment." }, 200);
+    if (verified.failed) {
+      // Gateway status can briefly report failed while its settlement is still completing.
+      // Keep the checkout hold available for a later successful verification; a new checkout
+      // replaces this hold, and an explicit browser-back cancellation releases it below.
+      if (!abandon) return c.json({ status: "failed", message: "The gateway has not confirmed this payment. No reservation is confirmed. You can retry; starting another checkout will replace this hold with a fresh 20-minute hold." }, 200);
+      const now = new Date();
+      await db.transaction(async (tx) => {
+        const [currentPayment] = await tx.select({ status: payments.status }).from(payments).where(eq(payments.id, payment.paymentId)).for("update").limit(1);
+        if (!currentPayment || currentPayment.status === "successful") return;
+        await tx.update(payments).set({ status: "failed", updatedAt: now }).where(and(eq(payments.id, payment.paymentId), eq(payments.status, "pending")));
+        if (attempt) await tx.update(paymentTransactions).set({ status: "failed", responseMetadata: verified.response, processedAt: now }).where(eq(paymentTransactions.id, attempt.id));
+        const children = await tx.select({ id: bookings.id, status: bookings.status }).from(bookings).where(eq(bookings.bookingGroupId, bookingGroupId));
+        await tx.update(bookingGroups).set({ status: "expired", holdExpiresAt: null, updatedAt: now }).where(and(eq(bookingGroups.id, bookingGroupId), eq(bookingGroups.status, "pending_payment")));
+        if (children.length) {
+          await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now }).where(and(inArray(bookingRooms.bookingId, children.map((child) => child.id)), eq(bookingRooms.allocationStatus, "held")));
+          for (const child of children) if (child.status === "pending_payment") await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: "pending_payment", newStatus: "expired", reason: "Payment provider confirmed the attempt failed or was cancelled" });
+        }
+      });
+      return c.json({ status: "failed", message: "Payment was not completed. The reservation is not confirmed and its temporary room hold has been released. You can try again." }, 200);
+    }
+    if (!verified.paid) {
+      const now = new Date();
+      const state = await db.transaction(async (tx) => {
+        const [currentPayment] = await tx.select({ status: payments.status }).from(payments).where(eq(payments.id, payment.paymentId)).for("update").limit(1);
+        if (!currentPayment) return "expired" as const;
+        if (currentPayment.status === "successful") {
+          const [currentGroup] = await tx.select({ status: bookingGroups.status }).from(bookingGroups).where(eq(bookingGroups.id, bookingGroupId)).limit(1);
+          return currentGroup?.status === "confirmed" ? "confirmed" as const : "review_required" as const;
+        }
+        const [currentGroup] = await tx.select({ status: bookingGroups.status, holdExpiresAt: bookingGroups.holdExpiresAt }).from(bookingGroups).where(eq(bookingGroups.id, bookingGroupId)).for("update").limit(1);
+        if (!abandon && currentGroup?.status === "pending_payment" && currentGroup.holdExpiresAt && currentGroup.holdExpiresAt > now) return "held" as const;
+        const children = await tx.select({ id: bookings.id, status: bookings.status }).from(bookings).where(eq(bookings.bookingGroupId, bookingGroupId));
+        await tx.update(bookingGroups).set({ status: "expired", holdExpiresAt: null, updatedAt: now }).where(and(eq(bookingGroups.id, bookingGroupId), eq(bookingGroups.status, "pending_payment")));
+        if (children.length) {
+          await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now }).where(and(inArray(bookingRooms.bookingId, children.map((child) => child.id)), eq(bookingRooms.allocationStatus, "held")));
+          for (const child of children) if (child.status === "pending_payment") await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: "pending_payment", newStatus: "expired", reason: abandon ? "Guest returned to the site before confirming payment; temporary room hold released" : "Payment was still unconfirmed when the temporary room hold expired" });
+        }
+        if (abandon) {
+          await tx.update(payments).set({ status: "failed", updatedAt: now }).where(and(eq(payments.id, payment.paymentId), eq(payments.status, "pending")));
+          if (attempt) await tx.update(paymentTransactions).set({ status: "failed", responseMetadata: verified.response, processedAt: now }).where(eq(paymentTransactions.id, attempt.id));
+        }
+        return abandon ? "abandoned" as const : "expired" as const;
+      });
+      if (state === "confirmed") return c.json({ status: "confirmed", message: "Payment received. Your reservation is confirmed." }, 200);
+      if (state === "review_required") return c.json({ status: "review_required", message: "Payment was received after the room hold ended. The room is not reserved; contact the hotel to resolve the payment." }, 200);
+      if (state === "abandoned") return c.json({ status: "failed", message: "Checkout cancelled. Payment was not confirmed and the room hold has been released. You can return to rooms and book again." }, 200);
+      return c.json({ status: "pending", message: state === "held"
+        ? "Payment is not confirmed yet, so the reservation is not confirmed. The room is only on a temporary hold while payment is checked; check the status before retrying."
+        : "Payment is not confirmed and the temporary room hold has expired. The room is available again; check payment status before trying another payment." }, 200);
+    }
     const now = new Date();
-    const [group] = await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
+      const [currentPayment] = await tx.select({ status: payments.status }).from(payments).where(eq(payments.id, payment.paymentId)).for("update").limit(1);
+      const [currentGroup] = await tx.select({ status: bookingGroups.status, holdExpiresAt: bookingGroups.holdExpiresAt }).from(bookingGroups).where(eq(bookingGroups.id, bookingGroupId)).for("update").limit(1);
+      if (currentPayment?.status === "successful") return { kind: currentGroup?.status === "confirmed" ? "confirmed" as const : "review_required" as const, bookingReference: undefined };
+      if (!currentGroup || currentGroup.status !== "pending_payment" || !currentGroup.holdExpiresAt || currentGroup.holdExpiresAt <= now) {
+        await tx.update(payments).set({ status: "successful", receivedAt: now, updatedAt: now }).where(eq(payments.id, payment.paymentId));
+        if (attempt) await tx.update(paymentTransactions).set({ status: "succeeded", providerTransactionReference: verified.providerTransactionReference || gatewayReference, responseMetadata: verified.response, processedAt: now }).where(eq(paymentTransactions.id, attempt.id));
+        if (currentGroup?.status === "pending_payment") {
+          const children = await tx.select({ id: bookings.id, status: bookings.status }).from(bookings).where(eq(bookings.bookingGroupId, bookingGroupId));
+          await tx.update(bookingGroups).set({ status: "expired", holdExpiresAt: null, updatedAt: now }).where(eq(bookingGroups.id, bookingGroupId));
+          if (children.length) {
+            await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now }).where(and(inArray(bookingRooms.bookingId, children.map((child) => child.id)), eq(bookingRooms.allocationStatus, "held")));
+            for (const child of children) if (child.status === "pending_payment") await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: "pending_payment", newStatus: "expired", reason: "Payment was verified after the temporary room hold ended" });
+          }
+        }
+        return { kind: "review_required" as const, bookingReference: undefined };
+      }
       await tx.update(payments).set({ status: "successful", receivedAt: now, updatedAt: now }).where(eq(payments.id, payment.paymentId));
-      await tx.update(paymentTransactions).set({ status: "succeeded", providerTransactionReference: verified.providerTransactionReference || gatewayReference, responseMetadata: verified.response, processedAt: now }).where(and(eq(paymentTransactions.paymentId, payment.paymentId), eq(paymentTransactions.idempotencyKey, attempt.idempotencyKey)));
+      if (attempt) await tx.update(paymentTransactions).set({ status: "succeeded", providerTransactionReference: verified.providerTransactionReference || gatewayReference, responseMetadata: verified.response, processedAt: now }).where(eq(paymentTransactions.id, attempt.id));
       const [updatedGroup] = await tx.update(bookingGroups).set({ status: "confirmed", holdExpiresAt: null, updatedAt: now }).where(eq(bookingGroups.id, bookingGroupId)).returning({ id: bookingGroups.id, bookingReference: bookingGroups.bookingReference });
       const children = await tx.select({ id: bookings.id }).from(bookings).where(eq(bookings.bookingGroupId, bookingGroupId));
       if (children.length) await tx.update(bookingRooms).set({ allocationStatus: "confirmed" }).where(and(inArray(bookingRooms.bookingId, children.map((booking) => booking.id)), eq(bookingRooms.allocationStatus, "held")));
       for (const child of children) await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: "pending_payment", newStatus: "confirmed", reason: "Payment verified by provider" });
-      return [updatedGroup];
+      return { kind: "confirmed" as const, bookingReference: updatedGroup?.bookingReference };
     });
-    return c.json({ status: "confirmed", bookingReference: group?.bookingReference, message: "Payment received. Your reservation is confirmed." });
+    if (outcome.kind === "review_required") return c.json({ status: "review_required", message: "Payment was received after the room hold ended. The room is not reserved; contact the hotel to resolve the payment." }, 200);
+    return c.json({ status: "confirmed", bookingReference: outcome.bookingReference, message: "Payment received. Your reservation is confirmed." });
   } catch (error) {
     console.error("Checkout payment verification failed", error);
-    return c.json({ error: "Payment verification could not be completed. Your room hold is still active; refresh in a moment." }, 503);
+    if (abandon && checkoutContext) {
+      try {
+        const now = new Date();
+        await db.transaction(async (tx) => {
+          const [currentPayment] = await tx.select({ status: payments.status }).from(payments).where(eq(payments.id, checkoutContext!.paymentId)).for("update").limit(1);
+          if (!currentPayment || currentPayment.status === "successful") return;
+          const children = await tx.select({ id: bookings.id, status: bookings.status }).from(bookings).where(eq(bookings.bookingGroupId, checkoutContext!.bookingGroupId));
+          await tx.update(bookingGroups).set({ status: "expired", holdExpiresAt: null, updatedAt: now }).where(and(eq(bookingGroups.id, checkoutContext!.bookingGroupId), eq(bookingGroups.status, "pending_payment")));
+          if (children.length) {
+            await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now }).where(and(inArray(bookingRooms.bookingId, children.map((child) => child.id)), eq(bookingRooms.allocationStatus, "held")));
+            for (const child of children) if (child.status === "pending_payment") await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: "pending_payment", newStatus: "expired", reason: "Guest returned before payment could be verified; temporary room hold released" });
+          }
+          await tx.update(payments).set({ status: "failed", updatedAt: now }).where(and(eq(payments.id, checkoutContext!.paymentId), eq(payments.status, "pending")));
+        });
+      } catch (releaseError) { console.error("Failed to release abandoned checkout hold", releaseError); }
+      return c.json({ status: "failed", message: "Checkout was cancelled and the room hold has been released. Payment could not be confirmed; check with the hotel before attempting another payment." }, 200);
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    const timedOut = /abort|timeout|timed out|network|socket/i.test(message);
+    return c.json({ error: timedOut ? "The payment gateway could not be reached to verify payment. No reservation is confirmed; the temporary room hold remains until it expires. Check payment status before trying another payment." : "Payment verification could not be completed. No reservation is confirmed; the temporary room hold remains until it expires. Check payment status again shortly." }, 503);
   }
 });
 
@@ -1068,6 +1342,221 @@ app.post("/admin/bookings", async (c) => {
   return createConfirmedBooking(c, { source, userId: access.principal.userId });
 });
 
+app.get("/admin/operations", async (c) => {
+  noStore(c);
+  const housekeepingAccess = await staffAccess(c, "housekeeping.read");
+  const maintenanceAccess = await staffAccess(c, "maintenance.read");
+  const principal = housekeepingAccess.principal ?? maintenanceAccess.principal;
+  const db = housekeepingAccess.db ?? maintenanceAccess.db;
+  if (!principal) return c.json({ error: "Sign in to view hotel operations." }, 401);
+  const canReadHousekeeping = housekeepingAccess.allowed;
+  const canReadMaintenance = maintenanceAccess.allowed;
+  if (!db || (!canReadHousekeeping && !canReadMaintenance)) return c.json({ error: "You do not have permission to view hotel operations." }, 403);
+  try {
+    const [roomRows, staffRows, taskRows, maintenanceRows] = await Promise.all([
+      db.select({ id: rooms.id, roomNumber: rooms.roomNumber, roomTypeName: roomTypesTable.name, operationalStatus: rooms.operationalStatus, housekeepingStatus: rooms.housekeepingStatus })
+        .from(rooms).innerJoin(roomTypesTable, eq(rooms.roomTypeId, roomTypesTable.id)).orderBy(rooms.roomNumber),
+      db.select({ id: staff.id, firstName: staff.firstName, lastName: staff.lastName, jobTitle: staff.jobTitle, department: staff.department })
+        .from(staff).where(eq(staff.employmentStatus, "active")).orderBy(staff.firstName, staff.lastName),
+      canReadHousekeeping ? db.select({ id: housekeepingTasks.id, roomId: housekeepingTasks.roomId, roomNumber: rooms.roomNumber, roomTypeName: roomTypesTable.name, taskType: housekeepingTasks.taskType, priority: housekeepingTasks.priority, status: housekeepingTasks.status, assignedStaffId: housekeepingTasks.assignedStaffId, assignedFirstName: staff.firstName, assignedLastName: staff.lastName, scheduledFor: housekeepingTasks.scheduledFor, startedAt: housekeepingTasks.startedAt, completedAt: housekeepingTasks.completedAt, notes: housekeepingTasks.notes, createdAt: housekeepingTasks.createdAt })
+        .from(housekeepingTasks).innerJoin(rooms, eq(housekeepingTasks.roomId, rooms.id)).innerJoin(roomTypesTable, eq(rooms.roomTypeId, roomTypesTable.id)).leftJoin(staff, eq(housekeepingTasks.assignedStaffId, staff.id)).orderBy(sql`${housekeepingTasks.scheduledFor} ASC NULLS LAST`, sql`${housekeepingTasks.createdAt} DESC`).limit(250) : Promise.resolve([]),
+      canReadMaintenance ? db.select({ id: maintenanceRequests.id, roomId: maintenanceRequests.roomId, roomNumber: rooms.roomNumber, locationDescription: maintenanceRequests.locationDescription, category: maintenanceRequests.category, priority: maintenanceRequests.priority, status: maintenanceRequests.status, description: maintenanceRequests.description, assignedStaffId: maintenanceRequests.assignedStaffId, assignedFirstName: staff.firstName, assignedLastName: staff.lastName, reportedAt: maintenanceRequests.reportedAt, dueAt: maintenanceRequests.dueAt, resolvedAt: maintenanceRequests.resolvedAt, resolutionNotes: maintenanceRequests.resolutionNotes })
+        .from(maintenanceRequests).leftJoin(rooms, eq(maintenanceRequests.roomId, rooms.id)).leftJoin(staff, eq(maintenanceRequests.assignedStaffId, staff.id)).orderBy(sql`${maintenanceRequests.reportedAt} DESC`).limit(250) : Promise.resolve([]),
+    ]);
+    return c.json({ canReadHousekeeping, canManageHousekeeping: principal.isSuperAdministrator || (await staffAccess(c, "housekeeping.manage")).allowed,
+      canReadMaintenance, canManageMaintenance: principal.isSuperAdministrator || (await staffAccess(c, "maintenance.manage")).allowed,
+      rooms: roomRows, staff: staffRows, housekeepingTasks: taskRows, maintenanceRequests: maintenanceRows });
+  } catch (error) {
+    console.error("Hotel operations load failed", error);
+    return c.json({ error: "Hotel operations are temporarily unavailable." }, 503);
+  }
+});
+
+app.post("/admin/housekeeping-tasks", async (c) => {
+  const access = await staffAccess(c, "housekeeping.manage");
+  if (!access.principal) return c.json({ error: "Sign in to create a housekeeping task." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage housekeeping." }, 403);
+  const body = await c.req.raw.clone().json().catch(() => null) as Record<string, unknown> | null;
+  const roomId = body?.roomId;
+  const taskType = typeof body?.taskType === "string" ? body.taskType : "";
+  const priority = typeof body?.priority === "string" ? body.priority : "normal";
+  const rawAssignedStaffId = body?.assignedStaffId;
+  const assignedStaffId = typeof rawAssignedStaffId === "string" && rawAssignedStaffId ? rawAssignedStaffId : null;
+  const notes = typeof body?.notes === "string" ? body.notes.trim() : "";
+  const scheduledFor = typeof body?.scheduledFor === "string" && body.scheduledFor ? new Date(body.scheduledFor) : null;
+  if (!isUuid(roomId) || !["checkout_clean", "stayover_clean", "deep_clean", "inspection", "linen_change", "other"].includes(taskType)
+    || !["low", "normal", "high", "urgent"].includes(priority) || (rawAssignedStaffId !== undefined && rawAssignedStaffId !== null && rawAssignedStaffId !== "" && !isUuid(rawAssignedStaffId))
+    || (scheduledFor && !Number.isFinite(scheduledFor.getTime())) || notes.length > 4000) return c.json({ error: "Check the room, task type, priority, schedule, and notes." }, 400);
+  try {
+    const [room] = await access.db.select({ id: rooms.id }).from(rooms).where(eq(rooms.id, roomId)).limit(1);
+    if (!room) return c.json({ error: "Choose a room from the hotel inventory." }, 400);
+    if (assignedStaffId) {
+      const [assignee] = await access.db.select({ id: staff.id }).from(staff).where(and(eq(staff.id, assignedStaffId), eq(staff.employmentStatus, "active"))).limit(1);
+      if (!assignee) return c.json({ error: "Choose an active staff member." }, 400);
+    }
+    const [task] = await access.db.insert(housekeepingTasks).values({ roomId, taskType, priority, status: assignedStaffId ? "assigned" : "open", assignedStaffId, createdBy: access.principal.userId, scheduledFor, notes: notes || null }).returning({ id: housekeepingTasks.id });
+    await access.db.insert(auditLogs).values({ actorUserId: access.principal.userId, action: "housekeeping_task.created", entityType: "housekeeping_task", entityId: task.id, afterData: { roomId, taskType, priority, assignedStaffId, scheduledFor: scheduledFor?.toISOString() ?? null } });
+    return c.json({ id: task.id, message: "Housekeeping task created." }, 201);
+  } catch (error) {
+    console.error("Housekeeping task creation failed", error);
+    return c.json({ error: "Housekeeping task could not be created." }, 503);
+  }
+});
+
+app.patch("/admin/housekeeping-tasks/:id", async (c) => {
+  const access = await staffAccess(c, "housekeeping.manage");
+  if (!access.principal) return c.json({ error: "Sign in to update this task." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage housekeeping." }, 403);
+  const taskId = c.req.param("id");
+  const body = await c.req.raw.clone().json().catch(() => null) as Record<string, unknown> | null;
+  const status = body?.status;
+  const assignedStaffId = body?.assignedStaffId === "" ? null : body?.assignedStaffId;
+  if (!isUuid(taskId) || !["open", "assigned", "in_progress", "completed", "cancelled"].includes(String(status))
+    || (assignedStaffId !== undefined && assignedStaffId !== null && !isUuid(assignedStaffId))) return c.json({ error: "Choose a valid task status and staff member." }, 400);
+  try {
+    if (assignedStaffId) {
+      const [assignee] = await access.db.select({ id: staff.id }).from(staff).where(and(eq(staff.id, assignedStaffId as string), eq(staff.employmentStatus, "active"))).limit(1);
+      if (!assignee) return c.json({ error: "Choose an active staff member." }, 400);
+    }
+    const result = await access.db.transaction(async (tx) => {
+      const [task] = await tx.select().from(housekeepingTasks).where(eq(housekeepingTasks.id, taskId)).for("update").limit(1);
+      if (!task) return { error: "Housekeeping task not found.", status: 404 };
+      const now = new Date();
+      const nextStatus = String(status);
+      const assignee = assignedStaffId === undefined ? task.assignedStaffId : assignedStaffId as string | null;
+      const [updated] = await tx.update(housekeepingTasks).set({ status: nextStatus, assignedStaffId: assignee,
+        startedAt: nextStatus === "in_progress" ? task.startedAt ?? now : task.startedAt,
+        completedAt: nextStatus === "completed" ? task.completedAt ?? now : nextStatus === "cancelled" ? task.completedAt : null,
+        updatedAt: now }).where(eq(housekeepingTasks.id, taskId)).returning();
+      if (["in_progress", "completed"].includes(nextStatus)) {
+        const nextRoomStatus = nextStatus === "completed" ? "clean" : "in_progress";
+        const [room] = await tx.select({ housekeepingStatus: rooms.housekeepingStatus }).from(rooms).where(eq(rooms.id, task.roomId)).for("update").limit(1);
+        if (room && room.housekeepingStatus !== nextRoomStatus) {
+          await tx.update(rooms).set({ housekeepingStatus: nextRoomStatus, updatedAt: now }).where(eq(rooms.id, task.roomId));
+          await tx.insert(roomStatusHistory).values({ roomId: task.roomId, statusDomain: "housekeeping", oldStatus: room.housekeepingStatus, newStatus: nextRoomStatus, reason: `Housekeeping task ${nextStatus}`, changedBy: access.principal!.userId });
+        }
+      }
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "housekeeping_task.updated", entityType: "housekeeping_task", entityId: taskId, beforeData: { status: task.status, assignedStaffId: task.assignedStaffId }, afterData: { status: updated.status, assignedStaffId: updated.assignedStaffId } });
+      return { task: updated };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status as 404);
+    return c.json({ message: "Housekeeping task updated." });
+  } catch (error) {
+    console.error("Housekeeping task update failed", error);
+    return c.json({ error: "Housekeeping task could not be updated." }, 503);
+  }
+});
+
+app.post("/admin/maintenance-requests", async (c) => {
+  const access = await staffAccess(c, "maintenance.manage");
+  if (!access.principal) return c.json({ error: "Sign in to report a maintenance issue." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage maintenance requests." }, 403);
+  const body = await c.req.raw.clone().json().catch(() => null) as Record<string, unknown> | null;
+  const roomId = body?.roomId === "" ? null : body?.roomId ?? null;
+  const locationDescription = typeof body?.locationDescription === "string" ? body.locationDescription.trim() : "";
+  const category = typeof body?.category === "string" ? body.category.trim() : "";
+  const priority = typeof body?.priority === "string" ? body.priority : "normal";
+  const description = typeof body?.description === "string" ? body.description.trim() : "";
+  if ((roomId !== null && !isUuid(roomId)) || locationDescription.length < 2 || locationDescription.length > 180
+    || category.length < 2 || category.length > 40 || !["low", "normal", "high", "urgent"].includes(priority)
+    || description.length < 5 || description.length > 5000) return c.json({ error: "Enter the location, category, priority, and a clear issue description." }, 400);
+  try {
+    if (roomId) {
+      const [room] = await access.db.select({ id: rooms.id }).from(rooms).where(eq(rooms.id, roomId)).limit(1);
+      if (!room) return c.json({ error: "Choose a room from the hotel inventory." }, 400);
+    }
+    const [request] = await access.db.insert(maintenanceRequests).values({ roomId, locationDescription, category, priority, description, reportedByUserId: access.principal.userId }).returning({ id: maintenanceRequests.id });
+    await access.db.insert(auditLogs).values({ actorUserId: access.principal.userId, action: "maintenance_request.created", entityType: "maintenance_request", entityId: request.id, afterData: { roomId, locationDescription, category, priority } });
+    return c.json({ id: request.id, message: "Maintenance request submitted." }, 201);
+  } catch (error) {
+    console.error("Maintenance request creation failed", error);
+    return c.json({ error: "Maintenance request could not be submitted." }, 503);
+  }
+});
+
+app.patch("/admin/maintenance-requests/:id", async (c) => {
+  const access = await staffAccess(c, "maintenance.manage");
+  if (!access.principal) return c.json({ error: "Sign in to update this maintenance request." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage maintenance requests." }, 403);
+  const requestId = c.req.param("id");
+  const body = await c.req.raw.clone().json().catch(() => null) as Record<string, unknown> | null;
+  const status = body?.status;
+  const assignedStaffId = body?.assignedStaffId === "" ? null : body?.assignedStaffId;
+  const resolutionNotes = typeof body?.resolutionNotes === "string" ? body.resolutionNotes.trim() : undefined;
+  if (!isUuid(requestId) || !["open", "assigned", "in_progress", "resolved", "cancelled"].includes(String(status))
+    || (assignedStaffId !== undefined && assignedStaffId !== null && !isUuid(assignedStaffId))
+    || (resolutionNotes !== undefined && resolutionNotes.length > 4000)) return c.json({ error: "Choose a valid request status, staff member, and resolution note." }, 400);
+  try {
+    if (assignedStaffId) {
+      const [assignee] = await access.db.select({ id: staff.id }).from(staff).where(and(eq(staff.id, assignedStaffId as string), eq(staff.employmentStatus, "active"))).limit(1);
+      if (!assignee) return c.json({ error: "Choose an active staff member." }, 400);
+    }
+    const [request] = await access.db.select().from(maintenanceRequests).where(eq(maintenanceRequests.id, requestId)).limit(1);
+    if (!request) return c.json({ error: "Maintenance request not found." }, 404);
+    const nextStatus = String(status);
+    await access.db.update(maintenanceRequests).set({ status: nextStatus, assignedStaffId: assignedStaffId === undefined ? request.assignedStaffId : assignedStaffId as string | null,
+      resolvedAt: nextStatus === "resolved" ? request.resolvedAt ?? new Date() : null,
+      resolutionNotes: resolutionNotes === undefined ? request.resolutionNotes : resolutionNotes || null, updatedAt: new Date() }).where(eq(maintenanceRequests.id, requestId));
+    await access.db.insert(auditLogs).values({ actorUserId: access.principal.userId, action: "maintenance_request.updated", entityType: "maintenance_request", entityId: requestId, beforeData: { status: request.status, assignedStaffId: request.assignedStaffId }, afterData: { status: nextStatus, assignedStaffId: assignedStaffId === undefined ? request.assignedStaffId : assignedStaffId, resolutionNotes } });
+    return c.json({ message: "Maintenance request updated." });
+  } catch (error) {
+    console.error("Maintenance request update failed", error);
+    return c.json({ error: "Maintenance request could not be updated." }, 503);
+  }
+});
+
+app.get("/admin/guests", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "guests.read");
+  if (!access.principal) return c.json({ error: "Sign in to view guest records." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view guest records." }, 403);
+  try {
+    const profiles = await access.db.select({
+      id: guests.id, firstName: guests.firstName, lastName: guests.lastName, email: guests.email,
+      phone: guests.phone, createdAt: guests.createdAt,
+    }).from(guests).orderBy(sql`${guests.createdAt} DESC`).limit(1000);
+    const bookingRows = profiles.length ? await access.db.select({
+      guestId: bookingGuests.guestId, id: bookings.id, bookingReference: bookings.bookingReference,
+      guestName: bookings.guestName, checkIn: bookings.checkIn, checkOut: bookings.checkOut,
+      status: bookings.status, source: bookings.source, roomTypeName: roomTypesTable.name,
+      createdAt: bookings.createdAt,
+    }).from(bookingGuests).innerJoin(bookings, eq(bookingGuests.bookingId, bookings.id))
+      .innerJoin(roomTypesTable, eq(bookings.roomTypeId, roomTypesTable.id))
+      .where(inArray(bookingGuests.guestId, profiles.map((guest) => guest.id)))
+      .orderBy(sql`${bookings.createdAt} DESC`) : [];
+    const hotelDateParts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date()).map((part) => [part.type, part.value]));
+    const hotelToday = `${hotelDateParts.year}-${hotelDateParts.month}-${hotelDateParts.day}`;
+    const activeRoomStays = await access.db.select({
+      roomId: bookingRooms.roomId, bookingStatus: bookings.status,
+      operationalStatus: rooms.operationalStatus,
+    }).from(bookingRooms).innerJoin(bookings, eq(bookingRooms.bookingId, bookings.id))
+      .innerJoin(rooms, eq(bookingRooms.roomId, rooms.id)).where(and(
+        inArray(bookingRooms.allocationStatus, ["confirmed", "checked_in"]),
+        inArray(bookings.status, ["confirmed", "checked_in"]),
+        or(eq(bookings.status, "checked_in"), and(eq(bookings.status, "confirmed"), gt(bookings.checkOut, hotelToday))),
+      ));
+    const roomOccupancy = new Map(activeRoomStays.map((stay) => [stay.roomId,
+      stay.operationalStatus === "maintenance" ? "maintenance" : stay.operationalStatus === "out_of_service" ? "out_of_service" : stay.bookingStatus === "checked_in" ? "occupied" : "reserved"]));
+    const allocations = bookingRows.length ? await access.db.select({
+      roomId: rooms.id,
+      bookingId: bookingRooms.bookingId, roomNumber: rooms.roomNumber,
+      allocationStatus: bookingRooms.allocationStatus, operationalStatus: rooms.operationalStatus,
+      housekeepingStatus: rooms.housekeepingStatus,
+    }).from(bookingRooms).innerJoin(rooms, eq(bookingRooms.roomId, rooms.id))
+      .where(inArray(bookingRooms.bookingId, bookingRows.map((booking) => booking.id))) : [];
+    const roomsByBooking = new Map<string, (typeof allocations[number] & { roomStatus: string })[]>();
+    for (const allocation of allocations) roomsByBooking.set(allocation.bookingId, [...(roomsByBooking.get(allocation.bookingId) ?? []), {
+      ...allocation, roomStatus: roomOccupancy.get(allocation.roomId) ?? (allocation.operationalStatus === "maintenance" ? "maintenance" : allocation.operationalStatus === "out_of_service" ? "out_of_service" : "available"),
+    }]);
+    const staysByGuest = new Map<string, (typeof bookingRows[number] & { rooms: (typeof allocations[number] & { roomStatus: string })[] })[]>();
+    for (const row of bookingRows) staysByGuest.set(row.guestId, [...(staysByGuest.get(row.guestId) ?? []), { ...row, rooms: roomsByBooking.get(row.id) ?? [] }]);
+    return c.json({ guests: profiles.map((guest) => ({ ...guest, stays: staysByGuest.get(guest.id) ?? [] })) });
+  } catch (error) {
+    console.error("Guest records failed", error);
+    return c.json({ error: "Guest records are temporarily unavailable." }, 503);
+  }
+});
+
 app.get("/admin/bookings", async (c) => {
   noStore(c);
   const access = await staffAccess(c, "bookings.read");
@@ -1075,7 +1564,7 @@ app.get("/admin/bookings", async (c) => {
   if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view reservations." }, 403);
   try {
     const bookingRows = await access.db.select({
-      id: bookings.id, bookingReference: bookings.bookingReference, roomTypeId: bookings.roomTypeId,
+      id: bookings.id, bookingGroupId: bookings.bookingGroupId, bookingReference: bookings.bookingReference, roomTypeId: bookings.roomTypeId,
       roomTypeName: roomTypesTable.name, guestName: bookings.guestName, email: bookings.email, phone: bookings.phone,
       checkIn: bookings.checkIn, checkOut: bookings.checkOut, roomCount: bookings.roomCount, adultCount: bookings.adultCount,
       childCount: bookings.childCount, source: bookings.source, status: bookings.status, createdAt: bookings.createdAt,
@@ -1085,15 +1574,421 @@ app.get("/admin/bookings", async (c) => {
       .from(bookingRooms).innerJoin(rooms, eq(bookingRooms.roomId, rooms.id)).where(inArray(bookingRooms.bookingId, ids)) : [];
     const financials = ids.length ? await access.db.select({ bookingId: bookingFinancials.bookingId, grandTotal: bookingFinancials.grandTotal, currencyCode: bookingFinancials.currencyCode })
       .from(bookingFinancials).where(inArray(bookingFinancials.bookingId, ids)) : [];
+    const groupIds = [...new Set(bookingRows.map((booking) => booking.bookingGroupId).filter((id): id is string => Boolean(id)))];
+    const paymentRows = ids.length ? await access.db.select({
+      bookingId: payments.bookingId, bookingGroupId: payments.bookingGroupId, providerCode: payments.providerCode,
+      amount: payments.amount, currencyCode: payments.currencyCode, method: payments.method, status: payments.status,
+      receivedAt: payments.receivedAt, createdAt: payments.createdAt,
+    }).from(payments).where(or(inArray(payments.bookingId, ids), ...(groupIds.length ? [inArray(payments.bookingGroupId, groupIds)] : []))).orderBy(sql`${payments.createdAt} DESC`) : [];
     const allocatedByBooking = new Map<string, string[]>();
     allocations.forEach(({ bookingId, roomNumber }) => allocatedByBooking.set(bookingId, [...(allocatedByBooking.get(bookingId) ?? []), roomNumber]));
     const totalByBooking = new Map(financials.map((financial) => [financial.bookingId, financial]));
+    const paymentByBooking = new Map<string, typeof paymentRows[number]>();
+    for (const payment of paymentRows) {
+      const key = payment.bookingGroupId ?? payment.bookingId;
+      if (key && !paymentByBooking.has(key)) paymentByBooking.set(key, payment);
+    }
     return c.json({ bookings: bookingRows.map((booking) => ({
       ...booking, roomNumbers: allocatedByBooking.get(booking.id) ?? [], financial: totalByBooking.get(booking.id) ?? null,
+      payment: paymentByBooking.get(booking.bookingGroupId ?? booking.id) ?? null,
     })) });
   } catch (error) {
     console.error("Reservation list failed", error);
     return c.json({ error: "Reservations are temporarily unavailable." }, 503);
+  }
+});
+
+app.post("/admin/bookings/:id/confirm", async (c) => {
+  const access = await staffAccess(c, "bookings.manage");
+  if (!access.principal) return c.json({ error: "Sign in to confirm this reservation." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to confirm reservations." }, 403);
+  const bookingId = c.req.param("id");
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).for("update").limit(1);
+      if (!booking) return { error: "Reservation not found.", status: 404 };
+      if (!["expired", "pending_payment"].includes(booking.status)) return { error: "Only an expired or pending reservation with a successful payment can be confirmed here.", status: 409 };
+      const groupId = booking.bookingGroupId;
+      const paidRows = await tx.select({ id: payments.id, status: payments.status }).from(payments)
+        .where(groupId ? eq(payments.bookingGroupId, groupId) : eq(payments.bookingId, booking.id)).for("update");
+      if (!paidRows.some((payment) => payment.status === "successful")) return { error: "A successful payment could not be verified for this reservation.", status: 409 };
+      const childBookings = groupId
+        ? await tx.select({ id: bookings.id, status: bookings.status, bookingReference: bookings.bookingReference }).from(bookings).where(eq(bookings.bookingGroupId, groupId)).orderBy(bookings.id).for("update")
+        : [{ id: booking.id, status: booking.status, bookingReference: booking.bookingReference }];
+      if (childBookings.some((child) => !["expired", "pending_payment"].includes(child.status))) return { error: "Another stay in this booking group is no longer eligible for payment reconciliation.", status: 409 };
+      const childIds = childBookings.map((child) => child.id);
+      const allocations = await tx.update(bookingRooms).set({ allocationStatus: "confirmed", releasedAt: null })
+        .where(and(inArray(bookingRooms.bookingId, childIds), inArray(bookingRooms.allocationStatus, ["held", "released"])))
+        .returning({ bookingId: bookingRooms.bookingId });
+      if (new Set(allocations.map((row) => row.bookingId)).size !== childIds.length) return { error: "The original room assignment is missing. Review the inventory before confirming this payment.", status: 409 };
+      const now = new Date();
+      if (groupId) await tx.update(bookingGroups).set({ status: "confirmed", holdExpiresAt: null, updatedAt: now }).where(eq(bookingGroups.id, groupId));
+      else await tx.update(bookings).set({ status: "confirmed", holdExpiresAt: null, updatedAt: now }).where(eq(bookings.id, booking.id));
+      await tx.update(bookings).set({ status: "confirmed", holdExpiresAt: null, updatedAt: now }).where(inArray(bookings.id, childIds));
+      for (const child of childBookings) await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: child.status, newStatus: "confirmed", changedBy: access.principal!.userId, reason: "Staff reconciled successful payment and rechecked room availability" });
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "booking.confirmed_after_payment_review", entityType: "booking", entityId: booking.id, beforeData: { status: booking.status }, afterData: { status: "confirmed", bookingGroupId: groupId } });
+      return { bookingReference: booking.bookingReference, count: childBookings.length };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status as 404 | 409);
+    return c.json({ message: result.count > 1 ? `${result.count} stays confirmed after payment and room availability were checked.` : `Reservation ${result.bookingReference} confirmed after payment and room availability were checked.` });
+  } catch (error) {
+    console.error("Payment review confirmation failed", error);
+    const message = String((error as { code?: unknown }).code ?? "");
+    return message === "23P01" ? c.json({ error: "The original room is no longer available for these dates. Choose another room assignment before confirming." }, 409) : c.json({ error: "The reservation could not be confirmed. Refresh the booking and try again." }, 503);
+  }
+});
+
+app.post("/admin/bookings/:id/cancel", async (c) => {
+  const access = await staffAccess(c, "bookings.cancel");
+  if (!access.principal) return c.json({ error: "Sign in to cancel this reservation." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to cancel reservations." }, 403);
+  const bookingId = c.req.param("id");
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).for("update").limit(1);
+      if (!booking) return { error: "Reservation not found.", status: 404 };
+      if (booking.status !== "confirmed") return { error: "Only a confirmed reservation can be cancelled from this action.", status: 409 };
+      const groupId = booking.bookingGroupId;
+      const paidRows = await tx.select({ id: payments.id, status: payments.status, currencyCode: payments.currencyCode })
+        .from(payments).where(groupId ? eq(payments.bookingGroupId, groupId) : eq(payments.bookingId, booking.id)).for("update");
+      const successfulPayments = paidRows.filter((payment) => payment.status === "successful");
+      if (!successfulPayments.length) return { error: "A successful payment is required to cancel this confirmed reservation here.", status: 409 };
+      const childBookings = groupId
+        ? await tx.select({ id: bookings.id, status: bookings.status }).from(bookings).where(eq(bookings.bookingGroupId, groupId)).orderBy(bookings.id).for("update")
+        : [{ id: booking.id, status: booking.status }];
+      if (childBookings.some((child) => child.status !== "confirmed")) return { error: "Every stay in this booking group must be confirmed before cancelling the group.", status: 409 };
+      const now = new Date();
+      const reason = "Reservation cancelled by hotel staff";
+      for (const child of childBookings) {
+        await tx.insert(bookingCancellations).values({ bookingId: child.id, requestedBy: "staff", reason, status: "approved", refundAmount: "0.00", currencyCode: successfulPayments[0].currencyCode.trim(), reviewedBy: access.principal!.userId, requestedAt: now, reviewedAt: now });
+        await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: "confirmed", newStatus: "cancelled", changedBy: access.principal!.userId, reason });
+      }
+      if (groupId) await tx.update(bookingGroups).set({ status: "cancelled", holdExpiresAt: null, updatedAt: now }).where(eq(bookingGroups.id, groupId));
+      else await tx.update(bookings).set({ status: "cancelled", cancelledAt: now, cancellationReason: reason, updatedAt: now }).where(eq(bookings.id, booking.id));
+      await tx.update(bookings).set({ cancelledAt: now, cancellationReason: reason, updatedAt: now }).where(inArray(bookings.id, childBookings.map((child) => child.id)));
+      await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now })
+        .where(and(inArray(bookingRooms.bookingId, childBookings.map((child) => child.id)), inArray(bookingRooms.allocationStatus, ["confirmed", "held"])));
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "booking.cancelled", entityType: "booking", entityId: booking.id, beforeData: { status: "confirmed" }, afterData: { status: "cancelled", bookingGroupId: groupId, refundAmount: "0.00" } });
+      return { count: childBookings.length };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status as 404 | 409);
+    return c.json({ message: result.count > 1 ? `${result.count} reservations cancelled and their rooms released. Payment remains recorded; no refund was issued.` : "Reservation cancelled and its room released. Payment remains recorded; no refund was issued." });
+  } catch (error) {
+    console.error("Reservation cancellation failed", error);
+    return c.json({ error: "The reservation could not be cancelled. Refresh the booking and try again." }, 503);
+  }
+});
+
+app.get("/admin/refunds", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "payments.read");
+  if (!access.principal) return c.json({ error: "Sign in to view refunds." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view refunds." }, 403);
+  try {
+    const paymentRows = await access.db.select({
+      id: payments.id, bookingId: payments.bookingId, bookingGroupId: payments.bookingGroupId,
+      paymentReference: payments.paymentReference, providerCode: payments.providerCode, amount: payments.amount,
+      currencyCode: payments.currencyCode, status: payments.status, receivedAt: payments.receivedAt,
+      createdAt: payments.createdAt, bookingReference: sql<string>`COALESCE(${bookingGroups.bookingReference}, ${bookings.bookingReference})`,
+      guestName: bookings.guestName, email: bookings.email, phone: bookings.phone, checkIn: bookings.checkIn, checkOut: bookings.checkOut,
+      roomTypeName: roomTypesTable.name,
+    }).from(payments).leftJoin(bookings, eq(payments.bookingId, bookings.id))
+      .leftJoin(bookingGroups, eq(payments.bookingGroupId, bookingGroups.id))
+      .leftJoin(roomTypesTable, eq(bookings.roomTypeId, roomTypesTable.id))
+      .orderBy(sql`${payments.createdAt} DESC`).limit(250);
+    const paymentIds = paymentRows.map((payment) => payment.id);
+    const refundRows = paymentIds.length ? await access.db.select({
+      id: refunds.id, paymentId: refunds.paymentId, refundReference: refunds.refundReference,
+      amount: refunds.amount, currencyCode: refunds.currencyCode, reason: refunds.reason,
+      status: refunds.status, transferReference: refunds.providerReference, createdAt: refunds.createdAt,
+      completedAt: refunds.completedAt,
+    }).from(refunds).where(inArray(refunds.paymentId, paymentIds)).orderBy(sql`${refunds.createdAt} DESC`) : [];
+    const refundIds = refundRows.map((refund) => refund.id);
+    const refundDetailRows = refundIds.length ? await access.db.select({ refundId: paymentTransactions.refundId, requestMetadata: paymentTransactions.requestMetadata })
+      .from(paymentTransactions).where(and(inArray(paymentTransactions.refundId, refundIds), eq(paymentTransactions.transactionType, "refund"))) : [];
+    const detailsAvailable = new Set<string>();
+    for (const row of refundDetailRows) {
+      const encrypted = row.requestMetadata.manualRefundPayout as { ciphertext?: unknown; nonce?: unknown } | undefined;
+      if (row.refundId && typeof encrypted?.ciphertext === "string" && typeof encrypted.nonce === "string") detailsAvailable.add(row.refundId);
+    }
+    const transactionRows = paymentIds.length ? await access.db.select({
+      paymentId: paymentTransactions.paymentId, providerTransactionReference: paymentTransactions.providerTransactionReference,
+      status: paymentTransactions.status,
+    }).from(paymentTransactions).where(and(inArray(paymentTransactions.paymentId, paymentIds), eq(paymentTransactions.transactionType, "charge"))) : [];
+    const refundsByPayment = new Map<string, typeof refundRows>();
+    refundRows.forEach((refund) => refundsByPayment.set(refund.paymentId, [...(refundsByPayment.get(refund.paymentId) ?? []), refund]));
+    const chargeByPayment = new Map<string, typeof transactionRows[number]>();
+    transactionRows.forEach((transaction) => { if (transaction.status === "succeeded" && !chargeByPayment.has(transaction.paymentId)) chargeByPayment.set(transaction.paymentId, transaction); });
+    return c.json({ payments: paymentRows.map((payment) => ({
+      ...payment,
+      providerTransactionReference: chargeByPayment.get(payment.id)?.providerTransactionReference ?? null,
+       refunds: (refundsByPayment.get(payment.id) ?? []).map((refund) => ({ ...refund, detailsAvailable: detailsAvailable.has(refund.id) })),
+      refundedAmount: (refundsByPayment.get(payment.id) ?? []).filter((refund) => refund.status !== "failed").reduce((sum, refund) => sum + Number(refund.amount), 0).toFixed(2),
+    })) });
+  } catch (error) {
+    console.error("Refund register failed", error);
+    return c.json({ error: "Refund records are temporarily unavailable." }, 503);
+  }
+});
+
+app.get("/admin/finance/analytics", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "payments.read");
+  if (!access.principal) return c.json({ error: "Sign in to view financial analytics." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view financial analytics." }, 403);
+  const requestedPeriod = c.req.query("period");
+  const period = requestedPeriod === "daily" || requestedPeriod === "weekly" || requestedPeriod === "monthly" || requestedPeriod === "yearly" ? requestedPeriod : "daily";
+  const parseDate = (value: string | undefined) => {
+    if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const parsed = new Date(`${value}T00:00:00.000Z`);
+    return Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value ? null : parsed;
+  };
+  if ((c.req.query("startDate") && !parseDate(c.req.query("startDate"))) || (c.req.query("endDate") && !parseDate(c.req.query("endDate")))) {
+    return c.json({ error: "Choose valid start and end dates." }, 400);
+  }
+  const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+  const startOfPeriod = parseDate(c.req.query("startDate")) ?? new Date(today.getTime() - 29 * 86400000);
+  const selectedEndDate = parseDate(c.req.query("endDate")) ?? today;
+  if (selectedEndDate < startOfPeriod) return c.json({ error: "The end date must be on or after the start date." }, 400);
+  if (selectedEndDate.getTime() - startOfPeriod.getTime() > 3660 * 86400000) return c.json({ error: "Choose a reporting range of ten years or less." }, 400);
+  const endExclusive = new Date(selectedEndDate.getTime() + 86400000);
+  try {
+    const paymentsInRange = await access.db.select({
+      currencyCode: payments.currencyCode, total: sql<string>`coalesce(sum(${payments.amount}), 0)::text`,
+      count: sql<number>`count(*)::int`,
+    }).from(payments).where(and(inArray(payments.status, ["successful", "partially_refunded", "refunded"]), gte(payments.receivedAt, startOfPeriod), lt(payments.receivedAt, endExclusive))).groupBy(payments.currencyCode);
+    const refundsInRange = await access.db.select({
+      currencyCode: refunds.currencyCode, total: sql<string>`coalesce(sum(${refunds.amount}), 0)::text`,
+      count: sql<number>`count(*)::int`,
+    }).from(refunds).where(and(eq(refunds.status, "succeeded"), gte(refunds.completedAt, startOfPeriod), lt(refunds.completedAt, endExclusive))).groupBy(refunds.currencyCode);
+    const bucketUnit = sql.raw(period === "daily" ? "'day'" : period === "weekly" ? "'week'" : period === "monthly" ? "'month'" : "'year'");
+    const bucketFormat = sql.raw(period === "yearly" ? "'YYYY'" : "'YYYY-MM-DD'");
+    const bucket = sql`date_trunc(${bucketUnit}, ${payments.receivedAt})`;
+    const paymentTrend = await access.db.select({
+      bucket: sql<string>`to_char(${bucket}, ${bucketFormat})`, currencyCode: payments.currencyCode,
+      total: sql<string>`coalesce(sum(${payments.amount}), 0)::text`, count: sql<number>`count(*)::int`,
+    }).from(payments).where(and(inArray(payments.status, ["successful", "partially_refunded", "refunded"]), gte(payments.receivedAt, startOfPeriod), lt(payments.receivedAt, endExclusive))).groupBy(bucket, payments.currencyCode).orderBy(bucket);
+    const refundBucket = sql`date_trunc(${bucketUnit}, ${refunds.completedAt})`;
+    const refundTrend = await access.db.select({
+      bucket: sql<string>`to_char(${refundBucket}, ${bucketFormat})`, currencyCode: refunds.currencyCode,
+      total: sql<string>`coalesce(sum(${refunds.amount}), 0)::text`, count: sql<number>`count(*)::int`,
+    }).from(refunds).where(and(eq(refunds.status, "succeeded"), gte(refunds.completedAt, startOfPeriod), lt(refunds.completedAt, endExclusive))).groupBy(refundBucket, refunds.currencyCode).orderBy(refundBucket);
+    const [openRefunds] = await access.db.select({ count: sql<number>`count(*)::int` }).from(refunds).where(eq(refunds.status, "pending"));
+    const [failedPayments] = await access.db.select({ count: sql<number>`count(*)::int` }).from(payments).where(and(eq(payments.status, "failed"), gte(payments.createdAt, startOfPeriod), lt(payments.createdAt, endExclusive)));
+    const currencies = [...new Set([...paymentsInRange, ...refundsInRange].map((row) => row.currencyCode.trim()))];
+    const summary = currencies.map((currencyCode) => {
+      const gross = Number(paymentsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.total ?? 0);
+      const paymentCount = Number(paymentsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.count ?? 0);
+      const refunded = Number(refundsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.total ?? 0);
+      const refundsCount = Number(refundsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.count ?? 0);
+      return { currencyCode, grossRevenue: gross.toFixed(2), refunds: refunded.toFixed(2), netRevenue: (gross - refunded).toFixed(2), successfulPayments: paymentCount, completedRefunds: refundsCount, averagePayment: paymentCount ? (gross / paymentCount).toFixed(2) : "0.00" };
+    });
+    const trendMap = new Map<string, { bucket: string; currencyCode: string; gross: number; refunds: number; payments: number; refundCount: number }>();
+    for (const row of paymentTrend) {
+      const currencyCode = row.currencyCode.trim(); const key = `${row.bucket}:${currencyCode}`;
+      trendMap.set(key, { bucket: row.bucket, currencyCode, gross: Number(row.total), refunds: 0, payments: Number(row.count), refundCount: 0 });
+    }
+    for (const row of refundTrend) {
+      const currencyCode = row.currencyCode.trim(); const key = `${row.bucket}:${currencyCode}`;
+      const point = trendMap.get(key) ?? { bucket: row.bucket, currencyCode, gross: 0, refunds: 0, payments: 0, refundCount: 0 };
+      point.refunds = Number(row.total); point.refundCount = Number(row.count); trendMap.set(key, point);
+    }
+    return c.json({ period, startDate: startOfPeriod.toISOString().slice(0, 10), endDate: selectedEndDate.toISOString().slice(0, 10), summary, trend: [...trendMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket)), pendingRefunds: openRefunds?.count ?? 0, failedPayments: failedPayments?.count ?? 0 });
+  } catch (error) {
+    console.error("Finance analytics load failed", error);
+    return c.json({ error: "Financial analytics are temporarily unavailable." }, 503);
+  }
+});
+
+app.get("/admin/finance/transactions", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "payments.read");
+  if (!access.principal) return c.json({ error: "Sign in to view financial transactions." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view financial transactions." }, 403);
+  const page = Math.max(1, Math.min(100000, Number.parseInt(c.req.query("page") ?? "1", 10) || 1));
+  const limit = 50;
+  const status = c.req.query("status")?.trim();
+  const search = c.req.query("search")?.trim().slice(0, 100);
+  try {
+    const conditions = [
+      ...(status && status !== "all" ? [eq(paymentTransactions.status, status)] : []),
+      ...(search ? [or(sql`${paymentTransactions.providerTransactionReference} ILIKE ${`%${search}%`}`, sql`${payments.paymentReference} ILIKE ${`%${search}%`}`, sql`${bookingGroups.bookingReference} ILIKE ${`%${search}%`}`, sql`${bookings.bookingReference} ILIKE ${`%${search}%`}`, sql`${bookings.guestName} ILIKE ${`%${search}%`}`)!] : []),
+    ];
+    const where = conditions.length ? and(...conditions) : undefined;
+    const rows = await access.db.select({ id: paymentTransactions.id, type: paymentTransactions.transactionType, status: paymentTransactions.status,
+      transactionReference: paymentTransactions.providerTransactionReference, createdAt: paymentTransactions.createdAt, processedAt: paymentTransactions.processedAt,
+      amount: paymentTransactions.amount, currencyCode: paymentTransactions.currencyCode, paymentReference: payments.paymentReference,
+      providerCode: payments.providerCode, paymentStatus: payments.status, bookingReference: sql<string>`COALESCE(${bookingGroups.bookingReference}, ${bookings.bookingReference})`,
+      guestName: bookings.guestName, refundReference: refunds.refundReference,
+    }).from(paymentTransactions).innerJoin(payments, eq(paymentTransactions.paymentId, payments.id))
+      .leftJoin(bookings, eq(payments.bookingId, bookings.id)).leftJoin(bookingGroups, eq(payments.bookingGroupId, bookingGroups.id))
+      .leftJoin(refunds, eq(paymentTransactions.refundId, refunds.id)).where(where)
+      .orderBy(sql`${paymentTransactions.createdAt} DESC`).limit(limit).offset((page - 1) * limit);
+    const [total] = await access.db.select({ count: sql<number>`count(*)::int` }).from(paymentTransactions).innerJoin(payments, eq(paymentTransactions.paymentId, payments.id))
+      .leftJoin(bookings, eq(payments.bookingId, bookings.id)).leftJoin(bookingGroups, eq(payments.bookingGroupId, bookingGroups.id)).where(where);
+    return c.json({ transactions: rows, page, pageSize: limit, total: total?.count ?? 0 });
+  } catch (error) {
+    console.error("Financial transactions load failed", error);
+    return c.json({ error: "Financial transactions are temporarily unavailable." }, 503);
+  }
+});
+
+app.get("/admin/finance/audit", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "payments.read");
+  if (!access.principal) return c.json({ error: "Sign in to view the activity audit." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view the activity audit." }, 403);
+  const page = Math.max(1, Math.min(100000, Number.parseInt(c.req.query("page") ?? "1", 10) || 1));
+  const limit = 50;
+  const search = c.req.query("search")?.trim().slice(0, 100);
+  const action = c.req.query("action")?.trim().slice(0, 100);
+  try {
+    const where = and(
+      ...(action ? [sql`${auditLogs.action} ILIKE ${`%${action}%`}`] : []),
+      ...(search ? [or(sql`${auditLogs.action} ILIKE ${`%${search}%`}`, sql`${auditLogs.entityType} ILIKE ${`%${search}%`}`, sql`${staff.firstName} ILIKE ${`%${search}%`}`, sql`${staff.lastName} ILIKE ${`%${search}%`}`, sql`${users.email} ILIKE ${`%${search}%`}`)!] : []),
+    );
+    const rows = await access.db.select({ id: auditLogs.id, action: auditLogs.action, entityType: auditLogs.entityType, entityId: auditLogs.entityId,
+      beforeData: auditLogs.beforeData, afterData: auditLogs.afterData, requestId: auditLogs.requestId, createdAt: auditLogs.createdAt,
+      actorName: sql<string>`NULLIF(concat_ws(' ', ${staff.firstName}, ${staff.lastName}), '')`, actorEmail: users.email,
+    }).from(auditLogs).leftJoin(users, eq(auditLogs.actorUserId, users.id)).leftJoin(staff, eq(staff.userId, users.id)).where(where)
+      .orderBy(sql`${auditLogs.createdAt} DESC`).limit(limit).offset((page - 1) * limit);
+    const [total] = await access.db.select({ count: sql<number>`count(*)::int` }).from(auditLogs).leftJoin(users, eq(auditLogs.actorUserId, users.id)).leftJoin(staff, eq(staff.userId, users.id)).where(where);
+    const redact = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(redact);
+      if (!value || typeof value !== "object") return value;
+      return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) =>
+        [key, /password|secret|credential|ciphertext|nonce|account(number)?|token|authorization|api.?key/i.test(key) ? "[REDACTED]" : redact(item)]));
+    };
+    return c.json({ activities: rows.map((row) => ({ ...row, beforeData: redact(row.beforeData), afterData: redact(row.afterData) })), page, pageSize: limit, total: total?.count ?? 0 });
+  } catch (error) {
+    console.error("Activity audit load failed", error);
+    return c.json({ error: "Activity audit records are temporarily unavailable." }, 503);
+  }
+});
+
+app.get("/admin/refunds/:id/details", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to view refund payout details." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view refund payout details." }, 403);
+  try {
+    const [refund] = await access.db.select({ id: refunds.id, requestMetadata: paymentTransactions.requestMetadata, providerCode: payments.providerCode })
+      .from(refunds).innerJoin(payments, eq(refunds.paymentId, payments.id))
+      .innerJoin(paymentTransactions, and(eq(paymentTransactions.refundId, refunds.id), eq(paymentTransactions.transactionType, "refund")))
+      .where(eq(refunds.id, c.req.param("id"))).limit(1);
+    if (!refund) return c.json({ error: "Refund record not found." }, 404);
+    const encrypted = refund.requestMetadata.manualRefundPayout as { ciphertext?: unknown; nonce?: unknown } | undefined;
+    if (typeof encrypted?.ciphertext !== "string" || typeof encrypted.nonce !== "string") return c.json({ error: "Payout details are not available for this refund." }, 404);
+    const details = JSON.parse(await decryptGatewayCredential(encrypted.ciphertext, encrypted.nonce, c.env.PAYMENT_CONFIG_KEK)) as Record<string, string>;
+    await access.db.insert(auditLogs).values({ actorUserId: access.principal.userId, action: "refund.payout_details_viewed", entityType: "refund", entityId: refund.id, afterData: { providerCode: refund.providerCode } });
+    return c.json({ details });
+  } catch (error) {
+    console.error("Refund payout details could not be retrieved", error);
+    return c.json({ error: "Secure refund payout details are temporarily unavailable." }, 503);
+  }
+});
+
+app.post("/admin/payments/:id/refunds", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to initiate a refund." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage refunds." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const amount = Number(body?.amount);
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  const idempotencyKey = typeof body?.idempotencyKey === "string" ? body.idempotencyKey : "";
+  const refundDetails = {
+    guestName: typeof body?.guestName === "string" ? body.guestName.trim() : "",
+    guestPhone: typeof body?.guestPhone === "string" ? body.guestPhone.trim() : "",
+    guestEmail: typeof body?.guestEmail === "string" ? body.guestEmail.trim().toLowerCase() : "",
+    bankName: typeof body?.bankName === "string" ? body.bankName.trim() : "",
+    accountName: typeof body?.accountName === "string" ? body.accountName.trim() : "",
+    accountNumber: typeof body?.accountNumber === "string" ? body.accountNumber.replace(/\s+/g, "") : "",
+  };
+  if (!Number.isFinite(amount) || amount <= 0 || Math.round(amount * 100) !== amount * 100 || !reason || reason.length > 500 || !/^[\w-]{12,180}$/.test(idempotencyKey)) {
+    return c.json({ error: "Enter a valid refund amount, reason and request reference." }, 400);
+  }
+  if (refundDetails.guestName.length < 2 || refundDetails.guestName.length > 160
+    || !/^[+\d()\-\s]{7,32}$/.test(refundDetails.guestPhone)
+    || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(refundDetails.guestEmail) || refundDetails.guestEmail.length > 254
+    || refundDetails.bankName.length < 2 || refundDetails.bankName.length > 120
+    || refundDetails.accountName.length < 2 || refundDetails.accountName.length > 160
+    || !/^\d{6,20}$/.test(refundDetails.accountNumber)) {
+    return c.json({ error: "Enter the guest’s valid name, phone, email and complete bank account details." }, 400);
+  }
+  let refundDetailsEncrypted: Awaited<ReturnType<typeof encryptGatewayCredential>>;
+  try {
+    refundDetailsEncrypted = await encryptGatewayCredential(JSON.stringify(refundDetails), c.env.PAYMENT_CONFIG_KEK);
+  } catch (error) {
+    console.error("Refund detail encryption is unavailable", error);
+    return c.json({ error: "Secure refund detail storage is not configured." }, 503);
+  }
+  const paymentId = c.req.param("id");
+  let refundContext: { id: string; reference: string } | null = null;
+  try {
+    const existing = await access.db.select({ id: refunds.id, refundReference: refunds.refundReference, status: refunds.status }).from(refunds).where(eq(refunds.idempotencyKey, idempotencyKey)).limit(1);
+    if (existing[0]) return c.json({ refund: existing[0], message: "This refund request was already recorded." }, 200);
+    refundContext = await access.db.transaction(async (tx) => {
+      const [payment] = await tx.select().from(payments).where(eq(payments.id, paymentId)).for("update").limit(1);
+      if (!payment) throw Object.assign(new Error("Payment record not found."), { httpStatus: 404 });
+      if (!payment.providerCode || !["paystack", "flutterwave", "globalpay", "monnify"].includes(payment.providerCode)) throw Object.assign(new Error("This payment source does not support recorded refunds."), { httpStatus: 409 });
+      if (!["successful", "partially_refunded"].includes(payment.status)) throw Object.assign(new Error("Only a successful or partially refunded payment can be refunded."), { httpStatus: 409 });
+      const [sum] = await tx.select({ amount: sql<string>`COALESCE(SUM(${refunds.amount}), 0)` }).from(refunds).where(and(eq(refunds.paymentId, payment.id), sql`${refunds.status} <> 'failed'`));
+      const balance = Math.round((Number(payment.amount) - Number(sum?.amount ?? 0)) * 100) / 100;
+      if (amount > balance + 0.001) throw Object.assign(new Error(`Refund amount exceeds the remaining refundable balance of ${payment.currencyCode.trim()} ${balance.toFixed(2)}.`), { httpStatus: 409 });
+      const reference = `REF-${crypto.randomUUID().replaceAll("-", "").slice(0, 24).toUpperCase()}`;
+      const [refund] = await tx.insert(refunds).values({ paymentId: payment.id, refundReference: reference, idempotencyKey, amount: amount.toFixed(2), currencyCode: payment.currencyCode.trim(), reason, status: "pending", initiatedBy: access.principal!.userId }).returning({ id: refunds.id, refundReference: refunds.refundReference });
+      const transactionIdempotencyKey = `refund-${idempotencyKey}`.slice(0, 180);
+      await tx.insert(paymentTransactions).values({ paymentId: payment.id, refundId: refund.id, gatewayConfigId: payment.gatewayConfigId, transactionType: "refund", status: "pending", idempotencyKey: transactionIdempotencyKey, amount: amount.toFixed(2), currencyCode: payment.currencyCode, requestMetadata: { reason, refundReference: reference, manualRefundPayout: refundDetailsEncrypted } });
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "refund.manual_requested", entityType: "refund", entityId: refund.id, afterData: { paymentId: payment.id, amount: amount.toFixed(2), currencyCode: payment.currencyCode.trim(), providerCode: payment.providerCode } });
+      return { id: refund.id, reference };
+    });
+  } catch (error) {
+    const status = Number((error as { httpStatus?: unknown }).httpStatus ?? 503);
+    if (status === 503) console.error("Refund reservation failed", error);
+    return c.json({ error: error instanceof Error ? error.message : "Refund could not be started." }, status as 400 | 404 | 409 | 503);
+  }
+
+  return c.json({ refund: { id: refundContext.id, refundReference: refundContext.reference, status: "pending" }, manual: true, message: "Refund request recorded as pending. The manager must send the bank transfer separately, then staff can record the verified outcome here." }, 201);
+});
+
+app.post("/admin/refunds/:id/refresh", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to refresh a refund." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage refunds." }, 403);
+  return c.json({ error: "Refunds are reconciled manually. The manager sends the transfer outside this platform; staff then use Record Outcome." }, 409);
+});
+
+app.post("/admin/refunds/:id/manual-outcome", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to update a manual refund." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage refunds." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const status = body?.status === "succeeded" ? "succeeded" : body?.status === "failed" ? "failed" : "";
+  const transferReference = typeof body?.transferReference === "string" ? body.transferReference.trim() : "";
+  if (!status || status === "succeeded" && !transferReference) return c.json({ error: "Choose a final outcome and enter the bank transfer reference when completed." }, 400);
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [refund] = await tx.select({ id: refunds.id, status: refunds.status, paymentId: refunds.paymentId, providerCode: payments.providerCode })
+        .from(refunds).innerJoin(payments, eq(refunds.paymentId, payments.id)).where(eq(refunds.id, c.req.param("id"))).for("update").limit(1);
+      if (!refund) return { error: "Refund record not found.", status: 404 };
+      if (!refund.providerCode || !["paystack", "flutterwave", "globalpay", "monnify"].includes(refund.providerCode)) return { error: "This refund provider is not supported for manual reconciliation.", status: 409 };
+      if (refund.status !== "pending") return { error: "Only a pending manual refund can be updated.", status: 409 };
+      const now = new Date();
+      const [updated] = await tx.update(refunds).set({ status, providerReference: transferReference || null, completedAt: now }).where(eq(refunds.id, refund.id)).returning({ id: refunds.id, refundReference: refunds.refundReference });
+      await tx.update(paymentTransactions).set({ status, providerTransactionReference: transferReference || null, processedAt: now, responseMetadata: { recordedManually: true, updatedBy: access.principal!.userId } }).where(eq(paymentTransactions.refundId, refund.id));
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: `refund.manual_${status}`, entityType: "refund", entityId: refund.id, afterData: { providerCode: refund.providerCode, status, transferReference: transferReference || null } });
+      return { refund: updated, status };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status as 404 | 409);
+    return c.json({ refund: result.refund, message: result.status === "succeeded" ? "Refund outcome recorded as completed." : "Refund outcome recorded as failed." });
+  } catch (error) {
+    console.error("Manual refund update failed", error);
+    return c.json({ error: "Manual refund status could not be saved." }, 503);
   }
 });
 

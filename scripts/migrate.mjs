@@ -47,8 +47,8 @@ try {
     const appliedNames = new Set(applied.map((row) => row.name));
     const freshBaseline = appliedNames.has("baseline_single_hotel.sql");
     const requiredMigrations = freshBaseline
-      ? ["baseline_single_hotel.sql", "0006_multi_room_checkout.sql", "0007_release_expired_checkout_holds.sql", "0008_payment_gateway_contract_code.sql", "0009_encrypted_gateway_api_keys.sql"]
-      : ["0000_initial.sql", "0001_booking_checkout.sql", "0002_hotel_booking_domain.sql", "0003_single_hotel_management.sql", "0004_integrity_hardening.sql", "0006_multi_room_checkout.sql", "0007_release_expired_checkout_holds.sql", "0008_payment_gateway_contract_code.sql", "0009_encrypted_gateway_api_keys.sql"];
+      ? ["baseline_single_hotel.sql", "0006_multi_room_checkout.sql", "0007_release_expired_checkout_holds.sql", "0008_payment_gateway_contract_code.sql", "0009_encrypted_gateway_api_keys.sql", "0010_gateway_provider_credential_constraints.sql", "0011_fix_booking_group_status_sync.sql"]
+      : ["0000_initial.sql", "0001_booking_checkout.sql", "0002_hotel_booking_domain.sql", "0003_single_hotel_management.sql", "0004_integrity_hardening.sql", "0006_multi_room_checkout.sql", "0007_release_expired_checkout_holds.sql", "0008_payment_gateway_contract_code.sql", "0009_encrypted_gateway_api_keys.sql", "0010_gateway_provider_credential_constraints.sql", "0011_fix_booking_group_status_sync.sql"];
     const missingMigrations = requiredMigrations.filter((name) => !appliedNames.has(name));
     if (missingTables.length || legacyColumns.length || legacyTables.length || singleProfile[0].count !== 1 || exclusions.length !== 2 || missingMigrations.length) {
       throw new Error(JSON.stringify({ missingTables, legacyColumns, legacyTables, hotelProfileRows: singleProfile[0].count, allocationExclusionConstraints: exclusions.map((row) => row.conname), missingMigrations }));
