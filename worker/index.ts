@@ -2045,6 +2045,51 @@ app.post("/admin/bookings/:id/check-out", async (c) => {
   }
 });
 
+async function addPublicShareMetadata(response: Response, request: Request, env: Env) {
+  if (!response.ok || !response.headers.get("content-type")?.includes("text/html")) return response;
+  try {
+    const url = new URL(request.url);
+    if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return response;
+    const db = getDb(env.HYPERDRIVE.connectionString);
+    const [profile] = await db.select({ name: hotelProfile.name, description: hotelProfile.description, logoUrl: hotelProfile.logoUrl }).from(hotelProfile).where(eq(hotelProfile.id, 1)).limit(1);
+    const title = profile?.name ? `${profile.name} — Auchi, Nigeria` : "Regal Empire Luxury Hotel — Auchi, Nigeria";
+    const description = (profile?.description?.trim() || "A sanctuary of bespoke luxury in Auchi, Edo State.").slice(0, 300);
+    const rawLogo = profile?.logoUrl?.trim() || "https://regalempireluxuryhotel.com/wp-content/uploads/2026/05/regalempirelogo_nobg-255x255.webp";
+    const imageUrl = rawLogo.startsWith("/") ? new URL(rawLogo, url.origin).toString() : rawLogo;
+    const escapeAttribute = (value: string) => value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const canonicalUrl = `${url.origin}${url.pathname}`;
+    const metadata = [
+      `<meta name="description" content="${escapeAttribute(description)}" />`,
+      `<meta property="og:type" content="website" />`,
+      `<meta property="og:site_name" content="${escapeAttribute(profile?.name || "Regal Empire Luxury Hotel")}" />`,
+      `<meta property="og:title" content="${escapeAttribute(title)}" />`,
+      `<meta property="og:description" content="${escapeAttribute(description)}" />`,
+      `<meta property="og:url" content="${escapeAttribute(canonicalUrl)}" />`,
+      `<meta property="og:image" content="${escapeAttribute(imageUrl)}" />`,
+      `<meta property="og:image:alt" content="${escapeAttribute(profile?.name || "Regal Empire Luxury Hotel")} logo" />`,
+      `<meta name="twitter:card" content="summary_large_image" />`,
+      `<meta name="twitter:title" content="${escapeAttribute(title)}" />`,
+      `<meta name="twitter:description" content="${escapeAttribute(description)}" />`,
+      `<meta name="twitter:image" content="${escapeAttribute(imageUrl)}" />`,
+      `<link rel="image_src" href="${escapeAttribute(imageUrl)}" />`,
+      `<link rel="canonical" href="${escapeAttribute(canonicalUrl)}" />`,
+    ].join("\n    ");
+    let html = await response.text();
+    html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeAttribute(title)}</title>`)
+      .replace(/<meta\s+name="description"\s+content="[^"]*"\s*\/?\s*>/i, `<meta name="description" content="${escapeAttribute(description)}" />`)
+      .replace(/<meta\s+(?:property="og:[^"]+"|name="twitter:[^"]+"|name="description")\s+content="[^"]*"\s*\/?\s*>/gi, "")
+      .replace(/<link\s+rel="(?:image_src|canonical)"\s+href="[^"]*"\s*\/?\s*>/gi, "")
+      .replace(/<\/head>/i, `    ${metadata}\n  </head>`);
+    const headers = new Headers(response.headers);
+    headers.delete("content-length"); headers.delete("content-encoding"); headers.delete("etag");
+    headers.set("cache-control", "public, max-age=0, must-revalidate");
+    return new Response(html, { status: response.status, statusText: response.statusText, headers });
+  } catch (error) {
+    console.error("Public share metadata could not be loaded", error);
+    return response;
+  }
+}
+
 export default {
   fetch(request: Request, env: Env, executionContext: ExecutionContext) {
     const url = new URL(request.url);
@@ -2052,7 +2097,7 @@ export default {
       if (request.method !== "GET" && request.method !== "HEAD") return new Response("Not found", { status: 404 });
       const assetUrl = new URL("/", url);
       assetUrl.search = url.search;
-      return env.ASSETS.fetch(new Request(assetUrl, request));
+      return env.ASSETS.fetch(new Request(assetUrl, request)).then((response) => request.method === "HEAD" ? response : addPublicShareMetadata(response, request, env));
     }
     return app.fetch(request, env, executionContext);
   },

@@ -1,0 +1,8 @@
+.contact-bar .social-links{display:flex;align-items:center;gap:8px;margin-left:2px;font:inherit;letter-spacing:0}
+.contact-bar .social-links a{width:25px;height:25px;min-width:25px;display:grid;place-items:center;border:1px solid #ffffff55;border-radius:50%;color:#f7f4ed;transition:color .2s,border-color .2s,background .2s,transform .2s}
+.contact-bar .social-links a:hover{transform:translateY(-1px);border-color:var(--site-accent);background:var(--site-accent);color:#171611}
+.contact-bar .social-links a:focus-visible{outline:2px solid #e8d39c;outline-offset:3px}
+.contact-bar .social-links svg{width:12px;height:12px;display:block;fill:currentColor}
+.contact-bar .social-links a[aria-label="Instagram"] svg{fill:none;stroke:currentColor;stroke-width:1.8}
+.contact-bar .social-links .social-icon-dot{fill:currentColor;stroke:none}
+@media(max-width:700px){.contact-bar .social-links{gap:5px}.contact-bar .social-links a{width:22px;height:22px;min-width:22px}.contact-bar .social-links svg{width:11px;height:11px}}
