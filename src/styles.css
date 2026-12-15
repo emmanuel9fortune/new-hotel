@@ -591,8 +591,9 @@ body{overflow-x:hidden}
 .back-to-top:focus-visible{outline:2px solid #f0dfb8;outline-offset:4px}
 @media(max-width:600px){.back-to-top{right:18px;bottom:20px;width:44px;height:44px}}
 @media(prefers-reduced-motion:reduce){.back-to-top{transition:none}}
-.floating-socials{position:fixed;z-index:19;left:32px;bottom:30px;display:flex;align-items:center;gap:10px}
-.floating-social{width:48px;height:48px;display:grid;place-items:center;border-radius:50%;color:#fff;box-shadow:0 5px 18px rgba(0,0,0,.25);transition:transform .2s ease,filter .2s ease}
+.floating-socials{position:fixed;z-index:19;left:32px;bottom:30px;display:flex;align-items:center;gap:5px}
+.floating-social{width:48px;height:48px;display:grid;place-items:center;border-radius:50%;color:#fff;box-shadow:0 5px 18px rgba(0,0,0,.25);transition:transform .2s ease,filter .2s ease;animation:floating-social-bounce 2.8s ease-in-out infinite}
+.floating-social.whatsapp{animation-delay:.4s}
 .floating-social:hover{transform:translateY(-3px);filter:brightness(1.08)}
 .floating-social svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .floating-social.instagram{background:radial-gradient(circle at 30% 105%,#fdf497 0,#fdf497 5%,#fd5949 45%,#d6249f 65%,#285aeb 90%)}
@@ -600,8 +601,9 @@ body{overflow-x:hidden}
 .floating-social.whatsapp svg{width:26px;height:26px;stroke-width:1.6}
 .floating-social .instagram-dot{fill:currentColor;stroke:none}
 .floating-social:focus-visible{outline:2px solid #f0dfb8;outline-offset:4px}
-@media(max-width:600px){.floating-socials{left:18px;bottom:20px;gap:8px}.floating-social{width:44px;height:44px}.floating-social svg{width:22px;height:22px}}
-@media(prefers-reduced-motion:reduce){.floating-social{transition:none}}
+@keyframes floating-social-bounce{0%,72%,100%{translate:0 0}80%{translate:0 -8px}87%{translate:0 0}94%{translate:0 -3px}}
+@media(max-width:600px){.floating-socials{left:18px;bottom:20px;gap:4px}.floating-social{width:44px;height:44px}.floating-social svg{width:22px;height:22px}}
+@media(prefers-reduced-motion:reduce){.floating-social{transition:none;animation:none}}
 .rooms-page{background:#fff;color:#302d29}
 .rooms-page-hero{min-height:min(760px,80vh);height:720px;max-height:860px;position:relative;display:flex;align-items:center;background-position:center 55%;background-size:cover;color:#f5f1e8}
 .rooms-page-hero::after{content:"";position:absolute;left:7%;right:7%;bottom:0;height:1px;background:linear-gradient(90deg,transparent,var(--site-accent),transparent);opacity:.75}

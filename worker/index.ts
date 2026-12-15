@@ -3,13 +3,49 @@ import { and, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm
 import { getDb } from "./db/client";
 import {
   auditLogs, authSessions, bookingCancellations, bookingFinancials, bookingGuests, bookingPriceLines, bookingStatusHistory, bookings,
-  bookingGroups, bookingRooms, guests, hotelMedia, hotelProfile, housekeepingTasks, maintenanceRequests, paymentGatewayConfigs, paymentTransactions, payments, permissions, ratePlans, refunds, rolePermissions, roomImages, roomRates, roomStatusHistory, roomTypes as roomTypesTable, rooms, roles, siteSettings, staff, userRoles, users,
+  bookingGroups, bookingRooms, guests, hotelMedia, hotelProfile, housekeepingTasks, maintenanceRequests, passwordResetTokens, paymentGatewayConfigs, paymentTransactions, payments, permissions, ratePlans, refunds, rolePermissions, roomImages, roomRates, roomStatusHistory, roomTypes as roomTypesTable, rooms, roles, siteSettings, staff, superAdministrator, userRoles, users,
 } from "./db/schema";
-import { hashOpaqueToken, newOpaqueToken, verifyPasswordOrDummy } from "./auth/crypto";
+import { hashOpaqueToken, hashPassword, newOpaqueToken, verifyPasswordOrDummy } from "./auth/crypto";
 import { readSessionCookie, resolveSessionPrincipal, SESSION_DURATION_SECONDS, sessionCookie } from "./auth/session";
 import { decryptGatewayCredential, encryptGatewayCredential } from "./db/credentialVault";
 
 const app = new Hono<{ Bindings: Env }>().basePath("/api");
+
+app.use("*", async (c, next) => {
+  await next();
+  const pathname = new URL(c.req.url).pathname.replace(/^\/api(?=\/)/, "");
+  const method = c.req.method.toUpperCase();
+  if (!pathname.startsWith("/admin/") || !["POST", "PUT", "PATCH", "DELETE"].includes(method)) return;
+  const succeeded = c.res.status >= 200 && c.res.status < 300;
+  const hasDetailedAudit =
+    (method === "PATCH" && pathname === "/admin/site-settings")
+    || (method === "POST" && ["/admin/site-media", "/admin/rooms", "/admin/room-types", "/admin/housekeeping-tasks", "/admin/maintenance-requests"].includes(pathname))
+    || (method === "DELETE" && /^\/admin\/site-media\/[0-9a-f-]+$/i.test(pathname))
+    || (method === "PUT" && /^\/admin\/payment-gateways\/[a-z0-9_-]+$/i.test(pathname))
+    || (method === "PATCH" && /^\/admin\/(?:rooms|room-types|housekeeping-tasks|maintenance-requests)\/[0-9a-f-]+$/i.test(pathname))
+    || (method === "POST" && /^\/admin\/bookings\/[0-9a-f-]+\/(?:confirm|cancel)$/i.test(pathname))
+    || (method === "POST" && /^\/admin\/payments\/[0-9a-f-]+\/refunds$/i.test(pathname))
+    || (method === "POST" && /^\/admin\/refunds\/[0-9a-f-]+\/manual-outcome$/i.test(pathname))
+    || (method === "POST" && ["/admin/access/staff", "/admin/access/roles"].includes(pathname))
+    || (method === "PATCH" && /^\/admin\/access\/(?:staff|roles)\/[0-9a-f-]+$/i.test(pathname))
+    || (method === "POST" && /^\/admin\/access\/staff\/[0-9a-f-]+\/invite$/i.test(pathname))
+    || (method === "DELETE" && /^\/admin\/access\/staff\/[0-9a-f-]+$/i.test(pathname));
+  if (succeeded && hasDetailedAudit) return;
+  try {
+    const principal = await resolveSessionPrincipal(c.env.HYPERDRIVE.connectionString, readSessionCookie(c.req.header("cookie")));
+    if (!principal) return;
+    const segments = pathname.split("/").filter(Boolean);
+    const rootEntity = segments[1] ?? "admin";
+    const entityType = ({ "site-settings": "hotel_profile", "site-media": "hotel_media", "payment-gateways": "payment_gateway", "room-types": "room_type", "housekeeping-tasks": "housekeeping_task", "maintenance-requests": "maintenance_request", payments: "payment", bookings: "booking", rooms: "room", refunds: "refund" } as Record<string, string>)[rootEntity] ?? rootEntity.replaceAll("-", "_");
+    const entityId = segments.find((segment) => /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(segment)) ?? null;
+    const requestId = c.req.header("cf-ray")?.slice(0, 100) || crypto.randomUUID();
+    const ipAddress = c.req.header("cf-connecting-ip") ?? null;
+    const db = getDb(c.env.HYPERDRIVE.connectionString);
+    await db.insert(auditLogs).values({ actorUserId: principal.userId, action: `staff.${method.toLowerCase()}.${entityType}.${succeeded ? "succeeded" : "rejected"}`, entityType, entityId, requestId, ipAddress, afterData: { method, path: pathname, statusCode: c.res.status } });
+  } catch (error) {
+    console.error("Admin activity audit could not be recorded", error);
+  }
+});
 
 function sameOriginRequest(c: Context<{ Bindings: Env }>) {
   const origin = c.req.header("origin");
@@ -469,6 +505,7 @@ app.post("/auth/login", async (c) => {
         userId: user.id, refreshTokenHash: await hashOpaqueToken(token), expiresAt,
         lastUsedAt: new Date(), ipAddress, userAgent,
       });
+      await tx.insert(auditLogs).values({ actorUserId: user.id, action: "staff.session.login.succeeded", entityType: "staff_session", ipAddress, afterData: { userAgent } });
     });
     c.header("Set-Cookie", sessionCookie(token, new URL(c.req.url).protocol === "https:"), { append: true });
     return c.json({ authenticated: true });
@@ -490,7 +527,7 @@ app.get("/auth/session", async (c) => {
       .innerJoin(roles, eq(userRoles.roleId, roles.id))
       .innerJoin(rolePermissions, eq(rolePermissions.roleId, roles.id))
       .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
-      .where(eq(userRoles.userId, principal.userId));
+      .where(and(eq(userRoles.userId, principal.userId), or(isNull(userRoles.expiresAt), gt(userRoles.expiresAt, new Date()))));
     const roleCodes = [...new Set(assignments.map((row) => row.role))];
     const permissionKeys = [...new Set(assignments.map((row) => row.permission))];
     return c.json({ authenticated: true, user: {
@@ -510,15 +547,350 @@ app.post("/auth/logout", async (c) => {
   try {
     if (token) {
       const db = getDb(c.env.HYPERDRIVE.connectionString);
-      await db.update(authSessions).set({ revokedAt: new Date() }).where(and(
-        eq(authSessions.refreshTokenHash, await hashOpaqueToken(token)), isNull(authSessions.revokedAt),
-      ));
+      const principal = await resolveSessionPrincipal(c.env.HYPERDRIVE.connectionString, token);
+      await db.transaction(async (tx) => {
+        await tx.update(authSessions).set({ revokedAt: new Date() }).where(and(
+          eq(authSessions.refreshTokenHash, await hashOpaqueToken(token)), isNull(authSessions.revokedAt),
+        ));
+        if (principal) await tx.insert(auditLogs).values({ actorUserId: principal.userId, action: "staff.session.logout.succeeded", entityType: "staff_session" });
+      });
     }
     c.header("Set-Cookie", sessionCookie("", new URL(c.req.url).protocol === "https:", 0), { append: true });
     return c.json({ authenticated: false });
   } catch (error) {
     console.error("Session logout failed", error);
     return c.json({ error: "Sign-out is temporarily unavailable." }, 503);
+  }
+});
+
+app.post("/auth/change-password", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const token = readSessionCookie(c.req.header("cookie"));
+  const principal = await resolveSessionPrincipal(c.env.HYPERDRIVE.connectionString, token);
+  if (!principal || !token) return c.json({ error: "Sign in again to change your password." }, 401);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const currentPassword = typeof body?.currentPassword === "string" ? body.currentPassword : "";
+  const newPassword = typeof body?.newPassword === "string" ? body.newPassword : "";
+  if (!currentPassword || currentPassword.length > 128) return c.json({ error: "Enter your current password." }, 400);
+  if (newPassword.length < 12 || newPassword.length > 128 || new TextEncoder().encode(newPassword).length > 1024) return c.json({ error: "Choose a password between 12 and 128 characters." }, 400);
+  const db = getDb(c.env.HYPERDRIVE.connectionString);
+  try {
+    const [account] = await db.select({ passwordHash: users.passwordHash, accountStatus: users.accountStatus }).from(users).where(eq(users.id, principal.userId)).limit(1);
+    if (!account || account.accountStatus !== "active") return c.json({ error: "This account cannot change its password right now." }, 403);
+    if (!await verifyPasswordOrDummy(currentPassword, account.passwordHash)) return c.json({ error: "Your current password does not match." }, 400);
+    if (await verifyPasswordOrDummy(newPassword, account.passwordHash)) return c.json({ error: "Choose a password you have not used for this account." }, 400);
+    const passwordHash = await hashPassword(newPassword);
+    const currentTokenHash = await hashOpaqueToken(token);
+    await db.transaction(async (tx) => {
+      const [locked] = await tx.select({ passwordHash: users.passwordHash, accountStatus: users.accountStatus }).from(users).where(eq(users.id, principal.userId)).for("update").limit(1);
+      if (!locked || locked.accountStatus !== "active" || locked.passwordHash !== account.passwordHash) throw new Error("ACCOUNT_CHANGED");
+      await tx.update(users).set({ passwordHash, passwordChangedAt: new Date(), failedLoginCount: 0, lockedUntil: null, updatedAt: new Date() }).where(eq(users.id, principal.userId));
+      await tx.update(authSessions).set({ revokedAt: new Date() }).where(and(eq(authSessions.userId, principal.userId), sql`${authSessions.refreshTokenHash} <> ${currentTokenHash}`, isNull(authSessions.revokedAt)));
+      await tx.insert(auditLogs).values({ actorUserId: principal.userId, action: "staff.password.changed", entityType: "staff_account", entityId: principal.userId, afterData: { otherSessionsRevoked: true } });
+    });
+    return c.json({ message: "Password changed. Other active sessions have been signed out." });
+  } catch (error) {
+    if (error instanceof Error && error.message === "ACCOUNT_CHANGED") return c.json({ error: "Your account changed during this request. Sign in again and retry." }, 409);
+    console.error("Staff password change failed", error);
+    return c.json({ error: "Your password could not be changed right now." }, 503);
+  }
+});
+
+app.post("/auth/accept-invite", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const token = typeof body?.token === "string" ? body.token : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+  if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) return c.json({ error: "This staff invitation link is invalid or has expired." }, 400);
+  if (password.length < 12 || password.length > 128 || new TextEncoder().encode(password).length > 1024) return c.json({ error: "Choose a password between 12 and 128 characters." }, 400);
+  try {
+    const passwordHash = await hashPassword(password);
+    const db = getDb(c.env.HYPERDRIVE.connectionString);
+    const outcome = await db.transaction(async (tx) => {
+      const [invite] = await tx.select({ id: passwordResetTokens.id, userId: passwordResetTokens.userId }).from(passwordResetTokens)
+        .where(and(eq(passwordResetTokens.tokenHash, await hashOpaqueToken(token)), isNull(passwordResetTokens.usedAt), gt(passwordResetTokens.expiresAt, new Date())))
+        .for("update").limit(1);
+      if (!invite) return { error: "This staff invitation link is invalid or has expired." };
+      const [account] = await tx.select({ accountStatus: users.accountStatus }).from(users).where(eq(users.id, invite.userId)).for("update").limit(1);
+      if (!account || account.accountStatus !== "invited") return { error: "This account is no longer awaiting an invitation." };
+      const now = new Date();
+      await tx.update(passwordResetTokens).set({ usedAt: now }).where(and(eq(passwordResetTokens.userId, invite.userId), isNull(passwordResetTokens.usedAt)));
+      await tx.update(users).set({ passwordHash, accountStatus: "active", emailVerifiedAt: now, passwordChangedAt: now, failedLoginCount: 0, lockedUntil: null, updatedAt: now }).where(eq(users.id, invite.userId));
+      await tx.insert(auditLogs).values({ actorUserId: invite.userId, action: "staff.invitation.accepted", entityType: "staff_account", entityId: invite.userId });
+      return { ok: true };
+    });
+    if ("error" in outcome) return c.json({ error: outcome.error }, 400);
+    return c.json({ message: "Your staff account is ready. Sign in with your email and new password." });
+  } catch (error) {
+    console.error("Staff invitation acceptance failed", error);
+    return c.json({ error: "The invitation could not be accepted. Please try again." }, 503);
+  }
+});
+
+app.get("/admin/access", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "staff.manage");
+  if (!access.principal) return c.json({ error: "Sign in to manage staff access." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage staff access." }, 403);
+  try {
+    const db = access.db;
+    const [staffRows, roleRows, permissionRows, grantRows] = await Promise.all([
+      db.select({ id: staff.id, userId: staff.userId, employeeNumber: staff.employeeNumber, firstName: staff.firstName, lastName: staff.lastName, jobTitle: staff.jobTitle, department: staff.department, employmentStatus: staff.employmentStatus, email: users.email, accountStatus: users.accountStatus, lastLoginAt: users.lastLoginAt, createdAt: users.createdAt, isSuperAdministrator: superAdministrator.staffId })
+        .from(staff).innerJoin(users, eq(users.id, staff.userId)).leftJoin(superAdministrator, eq(superAdministrator.staffId, staff.id)).orderBy(staff.firstName, staff.lastName).limit(500),
+      db.select({ id: roles.id, name: roles.name, code: roles.code, description: roles.description }).from(roles).orderBy(roles.name),
+      db.select({ id: permissions.id, permissionKey: permissions.permissionKey, description: permissions.description }).from(permissions).orderBy(permissions.permissionKey),
+      db.select({ userId: userRoles.userId, roleId: roles.id, roleName: roles.name, roleCode: roles.code, permissionKey: permissions.permissionKey })
+        .from(userRoles).innerJoin(roles, eq(roles.id, userRoles.roleId)).leftJoin(rolePermissions, eq(rolePermissions.roleId, roles.id)).leftJoin(permissions, eq(permissions.id, rolePermissions.permissionId))
+        .where(or(isNull(userRoles.expiresAt), gt(userRoles.expiresAt, new Date()))),
+    ]);
+    const byUser = new Map<string, { roles: Array<{ id: string; name: string; code: string }>; permissions: string[] }>();
+    const byRole = new Map<string, string[]>();
+    for (const grant of grantRows) {
+      const user = byUser.get(grant.userId) ?? { roles: [], permissions: [] };
+      if (!user.roles.some((role) => role.id === grant.roleId)) user.roles.push({ id: grant.roleId, name: grant.roleName, code: grant.roleCode });
+      if (grant.permissionKey && !user.permissions.includes(grant.permissionKey)) user.permissions.push(grant.permissionKey);
+      byUser.set(grant.userId, user);
+      if (grant.permissionKey) {
+        const rolePermissionsList = byRole.get(grant.roleId) ?? [];
+        if (!rolePermissionsList.includes(grant.permissionKey)) rolePermissionsList.push(grant.permissionKey);
+        byRole.set(grant.roleId, rolePermissionsList);
+      }
+    }
+    const canManageRoles = access.principal.isSuperAdministrator;
+    const actorPermissions = byUser.get(access.principal.userId)?.permissions ?? [];
+    const safeRoles = roleRows.map((role) => ({ ...role, permissions: byRole.get(role.id) ?? [] }));
+    return c.json({ staff: staffRows.map((row) => ({ ...row, isDeleted: row.email.endsWith("@deleted.invalid"), isSuperAdministrator: Boolean(row.isSuperAdministrator), ...(byUser.get(row.userId) ?? { roles: [], permissions: [] }) })), roles: safeRoles, permissions: permissionRows, canManageRoles, actorPermissions });
+  } catch (error) {
+    console.error("Staff access roster failed", error);
+    return c.json({ error: "Staff access records are temporarily unavailable." }, 503);
+  }
+});
+
+app.post("/admin/access/staff", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "staff.manage");
+  if (!access.principal) return c.json({ error: "Sign in to add staff." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to add staff." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const firstName = typeof body?.firstName === "string" ? body.firstName.trim() : "";
+  const lastName = typeof body?.lastName === "string" ? body.lastName.trim() : "";
+  const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+  const jobTitle = typeof body?.jobTitle === "string" ? body.jobTitle.trim() || null : null;
+  const department = typeof body?.department === "string" ? body.department.trim() || null : null;
+  const employeeNumber = typeof body?.employeeNumber === "string" ? body.employeeNumber.trim() || null : null;
+  const roleIds = Array.isArray(body?.roleIds) ? [...new Set(body.roleIds.filter((id): id is string => typeof id === "string"))] : [];
+  if (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !/^\S+@\S+\.\S+$/.test(email) || email.length > 254 || (employeeNumber && employeeNumber.length > 32) || (jobTitle && jobTitle.length > 100) || (department && department.length > 80) || !roleIds.length || roleIds.some((id) => !/^[0-9a-f-]{36}$/i.test(id))) return c.json({ error: "Enter valid staff details and select at least one role." }, 400);
+  try {
+    const db = access.db;
+    const selectedRoles = await db.select({ id: roles.id }).from(roles).where(inArray(roles.id, roleIds));
+    if (selectedRoles.length !== roleIds.length) return c.json({ error: "One or more selected roles no longer exist." }, 400);
+    if (!access.principal.isSuperAdministrator) {
+      const actor = await db.select({ permission: permissions.permissionKey }).from(userRoles).innerJoin(rolePermissions, eq(rolePermissions.roleId, userRoles.roleId)).innerJoin(permissions, eq(permissions.id, rolePermissions.permissionId)).where(and(eq(userRoles.userId, access.principal.userId), or(isNull(userRoles.expiresAt), gt(userRoles.expiresAt, new Date()))));
+      const requested = await db.select({ permission: permissions.permissionKey }).from(rolePermissions).innerJoin(permissions, eq(permissions.id, rolePermissions.permissionId)).where(inArray(rolePermissions.roleId, roleIds));
+      const ceiling = new Set(actor.map((row) => row.permission));
+      if (requested.some((row) => !ceiling.has(row.permission))) return c.json({ error: "You cannot assign a role with permissions beyond your own access." }, 403);
+    }
+    const [emailExists] = await db.select({ id: users.id }).from(users).where(eq(users.emailNormalized, email)).limit(1);
+    if (emailExists) return c.json({ error: "An account with this email address already exists." }, 409);
+    const rawToken = newOpaqueToken();
+    const userId = crypto.randomUUID();
+    const staffId = crypto.randomUUID();
+    const now = new Date();
+    const passwordHash = await hashPassword(newOpaqueToken() + newOpaqueToken());
+    await db.transaction(async (tx) => {
+      await tx.insert(users).values({ id: userId, email, emailNormalized: email, passwordHash, accountStatus: "invited" });
+      await tx.insert(staff).values({ id: staffId, userId, firstName, lastName, jobTitle, department, employeeNumber });
+      await tx.insert(userRoles).values(roleIds.map((roleId) => ({ userId, roleId, grantedBy: access.principal!.userId })));
+      await tx.insert(passwordResetTokens).values({ userId, tokenHash: await hashOpaqueToken(rawToken), expiresAt: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000) });
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "staff.account.created", entityType: "staff_account", entityId: userId, afterData: { staffId, roleIds, accountStatus: "invited" }, requestId: c.req.header("cf-ray")?.slice(0, 100) ?? crypto.randomUUID(), ipAddress: c.req.header("cf-connecting-ip") ?? null });
+    });
+    const url = new URL("/admin/accept-invite/", c.req.url); url.searchParams.set("token", rawToken);
+    return c.json({ message: "Staff account created. Share the one-time setup link securely with the staff member.", staffId, inviteUrl: url.toString(), expiresAt: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString() }, 201);
+  } catch (error) {
+    console.error("Staff account creation failed", error);
+    return c.json({ error: "The staff account could not be created." }, 503);
+  }
+});
+
+app.patch("/admin/access/staff/:id", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "staff.manage");
+  if (!access.principal) return c.json({ error: "Sign in to manage staff." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage staff." }, 403);
+  const targetId = c.req.param("id");
+  if (!/^[0-9a-f-]{36}$/i.test(targetId)) return c.json({ error: "Staff account not found." }, 404);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  try {
+    const [target] = await access.db.select({ id: staff.id, userId: staff.userId, accountStatus: users.accountStatus, email: users.email, firstName: staff.firstName, lastName: staff.lastName, jobTitle: staff.jobTitle, department: staff.department, employeeNumber: staff.employeeNumber, isSuperAdministrator: superAdministrator.staffId })
+      .from(staff).innerJoin(users, eq(users.id, staff.userId)).leftJoin(superAdministrator, eq(superAdministrator.staffId, staff.id)).where(eq(staff.id, targetId)).limit(1);
+    if (!target) return c.json({ error: "Staff account not found." }, 404);
+    const isSuperAdministratorTarget = Boolean(target.isSuperAdministrator);
+    if (isSuperAdministratorTarget && (!access.principal.isSuperAdministrator || body?.accountStatus !== undefined || Array.isArray(body?.roleIds))) return c.json({ error: "The super administrator profile can be edited, but its role and account status are protected." }, 403);
+    const isSelf = target.userId === access.principal.userId;
+    const accountStatus = body?.accountStatus;
+    if (isSelf && (accountStatus === "disabled" || accountStatus === "invited" || Array.isArray(body?.roleIds))) return c.json({ error: "You cannot deactivate yourself or change your own roles here." }, 400);
+    const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : target.email;
+    const firstName = typeof body?.firstName === "string" ? body.firstName.trim() : target.firstName;
+    const lastName = typeof body?.lastName === "string" ? body.lastName.trim() : target.lastName;
+    const jobTitle = typeof body?.jobTitle === "string" ? body.jobTitle.trim() || null : target.jobTitle;
+    const department = typeof body?.department === "string" ? body.department.trim() || null : target.department;
+    const employeeNumber = typeof body?.employeeNumber === "string" ? body.employeeNumber.trim() || null : target.employeeNumber;
+    if (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !/^\S+@\S+\.\S+$/.test(email) || email.length > 254 || (jobTitle && jobTitle.length > 100) || (department && department.length > 80) || (employeeNumber && employeeNumber.length > 32)) return c.json({ error: "Check the staff details and try again." }, 400);
+    if (accountStatus !== undefined && !["active", "disabled"].includes(String(accountStatus))) return c.json({ error: "Only active or disabled account status can be set here." }, 400);
+    if (accountStatus === "active" && target.accountStatus === "invited") return c.json({ error: "The staff member must accept their invitation before activation." }, 400);
+    const roleIds = Array.isArray(body?.roleIds) ? [...new Set(body.roleIds.filter((id): id is string => typeof id === "string"))] : null;
+    if (email !== target.email) {
+      const [emailExists] = await access.db.select({ id: users.id }).from(users).where(eq(users.emailNormalized, email)).limit(1);
+      if (emailExists && emailExists.id !== target.userId) return c.json({ error: "Another account already uses this email address." }, 409);
+    }
+    if (roleIds) {
+      if (!roleIds.length || roleIds.some((id) => !/^[0-9a-f-]{36}$/i.test(id))) return c.json({ error: "Select at least one valid role." }, 400);
+      const selectedRoles = await access.db.select({ id: roles.id }).from(roles).where(inArray(roles.id, roleIds));
+      if (selectedRoles.length !== roleIds.length) return c.json({ error: "One or more selected roles no longer exist." }, 400);
+      if (!access.principal.isSuperAdministrator) {
+        const [actorRows, requested] = await Promise.all([
+          access.db.select({ permission: permissions.permissionKey }).from(userRoles).innerJoin(rolePermissions, eq(rolePermissions.roleId, userRoles.roleId)).innerJoin(permissions, eq(permissions.id, rolePermissions.permissionId)).where(and(eq(userRoles.userId, access.principal.userId), or(isNull(userRoles.expiresAt), gt(userRoles.expiresAt, new Date())))),
+          access.db.select({ permission: permissions.permissionKey }).from(rolePermissions).innerJoin(permissions, eq(permissions.id, rolePermissions.permissionId)).where(inArray(rolePermissions.roleId, roleIds)),
+        ]);
+        const ceiling = new Set(actorRows.map((row) => row.permission));
+        if (requested.some((row) => !ceiling.has(row.permission))) return c.json({ error: "You cannot assign a role with permissions beyond your own access." }, 403);
+      }
+    }
+    await access.db.transaction(async (tx) => {
+      await tx.update(staff).set({ firstName, lastName, jobTitle, department, employeeNumber, updatedAt: new Date() }).where(eq(staff.id, targetId));
+      if (email !== target.email) {
+        await tx.update(users).set({ email, emailNormalized: email, updatedAt: new Date() }).where(eq(users.id, target.userId));
+        await tx.update(authSessions).set({ revokedAt: new Date() }).where(and(eq(authSessions.userId, target.userId), isNull(authSessions.revokedAt)));
+      }
+      if (accountStatus) {
+        await tx.update(users).set({ accountStatus: String(accountStatus), updatedAt: new Date() }).where(eq(users.id, target.userId));
+        if (accountStatus === "disabled") await tx.update(authSessions).set({ revokedAt: new Date() }).where(and(eq(authSessions.userId, target.userId), isNull(authSessions.revokedAt)));
+      }
+      if (roleIds) {
+        await tx.delete(userRoles).where(eq(userRoles.userId, target.userId));
+        await tx.insert(userRoles).values(roleIds.map((roleId) => ({ userId: target.userId, roleId, grantedBy: access.principal!.userId })));
+      }
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: email !== target.email ? "staff.profile.updated" : accountStatus === "disabled" ? "staff.account.deactivated" : accountStatus === "active" ? "staff.account.activated" : roleIds ? "staff.roles.updated" : "staff.profile.updated", entityType: "staff_account", entityId: target.userId, beforeData: { accountStatus: target.accountStatus, jobTitle: target.jobTitle, department: target.department }, afterData: { accountStatus: accountStatus ?? target.accountStatus, roleIds, emailChanged: email !== target.email, jobTitle, department }, requestId: c.req.header("cf-ray")?.slice(0, 100) ?? crypto.randomUUID() });
+    });
+    return c.json({ message: accountStatus === "disabled" ? "Staff account deactivated; active sessions were revoked." : accountStatus === "active" ? "Staff account activated." : "Staff access updated." });
+  } catch (error) {
+    console.error("Staff account update failed", error);
+    return c.json({ error: "Staff access could not be updated." }, 503);
+  }
+});
+
+app.post("/admin/access/staff/:id/invite", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "staff.manage");
+  if (!access.principal) return c.json({ error: "Sign in to resend invitations." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to resend invitations." }, 403);
+  try {
+    const [target] = await access.db.select({ userId: staff.userId, accountStatus: users.accountStatus }).from(staff).innerJoin(users, eq(users.id, staff.userId)).where(eq(staff.id, c.req.param("id"))).limit(1);
+    if (!target || target.accountStatus !== "invited") return c.json({ error: "Only accounts awaiting an invitation can receive a new link." }, 400);
+    const token = newOpaqueToken(); const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    await access.db.transaction(async (tx) => {
+      await tx.update(passwordResetTokens).set({ usedAt: new Date() }).where(and(eq(passwordResetTokens.userId, target.userId), isNull(passwordResetTokens.usedAt)));
+      await tx.insert(passwordResetTokens).values({ userId: target.userId, tokenHash: await hashOpaqueToken(token), expiresAt });
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "staff.invitation.resent", entityType: "staff_account", entityId: target.userId });
+    });
+    const url = new URL("/admin/accept-invite/", c.req.url); url.searchParams.set("token", token);
+    return c.json({ message: "New invitation link created. Share it securely with the staff member.", inviteUrl: url.toString(), expiresAt: expiresAt.toISOString() });
+  } catch (error) {
+    console.error("Staff invitation resend failed", error);
+    return c.json({ error: "The invitation could not be recreated." }, 503);
+  }
+});
+
+app.delete("/admin/access/staff/:id", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "staff.manage");
+  if (!access.principal) return c.json({ error: "Sign in to remove staff access." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to remove staff." }, 403);
+  try {
+    const [target] = await access.db.select({ id: staff.id, userId: staff.userId, email: users.email, isSuperAdministrator: superAdministrator.staffId }).from(staff).innerJoin(users, eq(users.id, staff.userId)).leftJoin(superAdministrator, eq(superAdministrator.staffId, staff.id)).where(eq(staff.id, c.req.param("id"))).limit(1);
+    if (!target) return c.json({ error: "Staff account not found." }, 404);
+    if (target.isSuperAdministrator) return c.json({ error: "The super administrator account cannot be removed." }, 403);
+    if (target.userId === access.principal.userId) return c.json({ error: "You cannot remove your own staff account." }, 400);
+    if (target.email.endsWith("@deleted.invalid")) return c.json({ error: "This staff account has already been removed." }, 409);
+    const tombstoneEmail = `deleted-${target.userId}@deleted.invalid`;
+    await access.db.transaction(async (tx) => {
+      await tx.update(users).set({ email: tombstoneEmail, emailNormalized: tombstoneEmail, passwordHash: await hashPassword(newOpaqueToken() + newOpaqueToken()), accountStatus: "disabled", mfaEnabled: false, mfaSecretEncrypted: null, updatedAt: new Date() }).where(eq(users.id, target.userId));
+      await tx.update(staff).set({ firstName: "Deleted", lastName: "Staff", employeeNumber: null, jobTitle: null, department: null, employmentStatus: "terminated", updatedAt: new Date() }).where(eq(staff.id, target.id));
+      await tx.delete(userRoles).where(eq(userRoles.userId, target.userId));
+      await tx.update(authSessions).set({ revokedAt: new Date() }).where(and(eq(authSessions.userId, target.userId), isNull(authSessions.revokedAt)));
+      await tx.update(passwordResetTokens).set({ usedAt: new Date() }).where(and(eq(passwordResetTokens.userId, target.userId), isNull(passwordResetTokens.usedAt)));
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "staff.account.anonymized", entityType: "staff_account", entityId: target.userId, afterData: { accountStatus: "disabled", employmentStatus: "terminated" } });
+    });
+    return c.json({ message: "Staff account removed. Personal details were anonymized, access revoked, and historical records preserved." });
+  } catch (error) {
+    console.error("Staff account removal failed", error);
+    return c.json({ error: "The staff account could not be removed." }, 503);
+  }
+});
+
+app.post("/admin/access/roles", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "staff.manage");
+  if (!access.principal) return c.json({ error: "Sign in to create roles." }, 401);
+  if (!access.principal.isSuperAdministrator || !access.db) return c.json({ error: "Only the super administrator can define roles." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const description = typeof body?.description === "string" ? body.description.trim() : "";
+  const permissionIds = Array.isArray(body?.permissionIds) ? [...new Set(body.permissionIds.filter((id): id is string => typeof id === "string"))] : [];
+  if (!name || name.length > 80 || description.length > 2000 || permissionIds.some((id) => !/^[0-9a-f-]{36}$/i.test(id))) return c.json({ error: "Enter a role name and valid permissions." }, 400);
+  const code = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 80);
+  if (!code) return c.json({ error: "The role name must include a letter or number." }, 400);
+  try {
+    const available = permissionIds.length ? await access.db.select({ id: permissions.id }).from(permissions).where(inArray(permissions.id, permissionIds)) : [];
+    if (available.length !== permissionIds.length) return c.json({ error: "One or more permissions are invalid." }, 400);
+    const roleId = crypto.randomUUID();
+    await access.db.transaction(async (tx) => {
+      await tx.insert(roles).values({ id: roleId, name, code, description });
+      if (permissionIds.length) await tx.insert(rolePermissions).values(permissionIds.map((permissionId) => ({ roleId, permissionId })));
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "staff.role.created", entityType: "role", entityId: roleId, afterData: { name, code, permissionIds } });
+    });
+    return c.json({ message: "Role created.", roleId }, 201);
+  } catch (error) {
+    console.error("Role creation failed", error);
+    return c.json({ error: "The role could not be created. Check that its name is unique." }, 503);
+  }
+});
+
+app.patch("/admin/access/roles/:id", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "staff.manage");
+  if (!access.principal) return c.json({ error: "Sign in to change roles." }, 401);
+  if (!access.principal.isSuperAdministrator || !access.db) return c.json({ error: "Only the super administrator can define roles." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const description = typeof body?.description === "string" ? body.description.trim() : "";
+  const permissionIds = Array.isArray(body?.permissionIds) ? [...new Set(body.permissionIds.filter((id): id is string => typeof id === "string"))] : [];
+  if (!name || name.length > 80 || description.length > 2000 || permissionIds.some((id) => !/^[0-9a-f-]{36}$/i.test(id))) return c.json({ error: "Enter a role name and valid permissions." }, 400);
+  const roleId = c.req.param("id");
+  const code = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 80);
+  try {
+    const available = permissionIds.length ? await access.db.select({ id: permissions.id }).from(permissions).where(inArray(permissions.id, permissionIds)) : [];
+    if (available.length !== permissionIds.length) return c.json({ error: "One or more permissions are invalid." }, 400);
+    const [existing] = await access.db.select({ id: roles.id, name: roles.name, description: roles.description }).from(roles).where(eq(roles.id, roleId)).limit(1);
+    if (!existing) return c.json({ error: "Role not found." }, 404);
+    await access.db.transaction(async (tx) => {
+      await tx.update(roles).set({ name, code, description }).where(eq(roles.id, roleId));
+      await tx.delete(rolePermissions).where(eq(rolePermissions.roleId, roleId));
+      if (permissionIds.length) await tx.insert(rolePermissions).values(permissionIds.map((permissionId) => ({ roleId, permissionId })));
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "staff.role.updated", entityType: "role", entityId: roleId, beforeData: existing, afterData: { name, code, description, permissionIds } });
+    });
+    return c.json({ message: "Role updated." });
+  } catch (error) {
+    console.error("Role update failed", error);
+    return c.json({ error: "The role could not be updated. Check that its name is unique." }, 503);
   }
 });
 

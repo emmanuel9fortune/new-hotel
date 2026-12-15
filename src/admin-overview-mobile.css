@@ -1,0 +1,50 @@
+@media(max-width:600px){
+  .admin-shell:has(.admin-dashboard){background:#f3f4ef}
+  .admin-shell:has(.admin-dashboard) .admin-topbar{height:68px;padding:0 16px;background:#192820}
+  .admin-shell:has(.admin-dashboard) .admin-top-brand{gap:8px;font-size:9px;letter-spacing:.09em}
+  .admin-shell:has(.admin-dashboard) .admin-top-brand img{width:35px;height:35px}
+  .admin-shell:has(.admin-dashboard) .admin-top-brand small{margin-top:4px;font-size:6px;letter-spacing:.15em}
+  .admin-shell:has(.admin-dashboard) .admin-top-user{gap:9px;margin-left:auto}
+  .admin-shell:has(.admin-dashboard) .admin-user-name{display:none}
+  .admin-shell:has(.admin-dashboard) .admin-user-avatar{width:31px;height:31px;background:#ffffff0d}
+  .admin-shell:has(.admin-dashboard) .admin-top-user button{margin:0;padding:8px 10px;border-color:#ffffff40;font-size:8px;letter-spacing:.04em}
+  .admin-dashboard{padding:25px 15px 22px}
+  .admin-dashboard:before{top:0;height:345px;background:radial-gradient(ellipse at 4% 5%,#e1eadc 0,transparent 47%),radial-gradient(ellipse at 100% 0,#f0e6ce 0,transparent 42%)}
+  .admin-dashboard>.admin-eyebrow{margin:0 2px 11px;font-size:7px;letter-spacing:.16em}
+  .admin-dashboard-heading{position:relative;gap:14px;margin:0 0 16px;padding:19px 17px;border:1px solid #dce4d8;border-radius:4px;background:linear-gradient(135deg,#20372b,#304b39 62%,#475b41);box-shadow:0 9px 20px #23382919}
+  .admin-dashboard-heading h1{color:#fff;font-size:clamp(27px,8vw,34px);line-height:1.12}
+  .admin-dashboard-heading p{max-width:260px;margin:7px 0 0;color:#e0e7dc;font-size:10px;line-height:1.55}
+  .admin-secure-badge{align-self:flex-start;padding:7px 9px;border-color:#ffffff3d;background:#ffffff12;color:#f2ead8;font-size:6px;letter-spacing:.1em}
+  .admin-secure-badge i{width:5px;height:5px;background:#9ed19b;box-shadow:0 0 0 3px #9ed19b24}
+  .admin-overview-finance{margin-bottom:16px;padding:15px 13px;border-radius:4px;background:linear-gradient(145deg,#f5f7f1,#fff 64%,#f8f3e8);box-shadow:0 8px 18px #2634260b}
+  .admin-overview-finance-head{align-items:flex-start;gap:5px;margin-bottom:12px}
+  .admin-overview-finance-head .admin-eyebrow{margin-bottom:5px;font-size:6px;letter-spacing:.14em}
+  .admin-overview-finance-head h2{font-size:20px}
+  .admin-overview-finance-head>a{font-size:6px;letter-spacing:.07em}
+  .admin-overview-finance-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+  .admin-overview-finance-grid>article,.admin-overview-finance-grid>a{min-height:83px;gap:6px;padding:10px;border-radius:3px;background:#ffffffde}
+  .admin-overview-finance-grid>article>span,.admin-overview-finance-grid>a>span{font-size:6px;letter-spacing:.08em}
+  .admin-overview-finance-grid b{font-size:clamp(13px,4vw,16px)}
+  .admin-overview-finance-grid small{font-size:7px;line-height:1.35}
+  .admin-overview-finance-foot{margin-top:9px;font-size:7px;line-height:1.5}
+  .admin-module-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .admin-module-link{min-width:0}
+  .admin-module-card{min-height:158px;padding:13px 12px 11px;border-radius:4px;box-shadow:0 4px 12px #26291e08}
+  .admin-module-number{font-size:10px}
+  .admin-module-arrow{top:12px;right:12px;font-size:13px}
+  .admin-module-card h2{margin:13px 0 6px;font-size:16px;line-height:1.2}
+  .admin-module-card p{font-size:8px;line-height:1.5}
+  .admin-module-card>small{margin-top:11px;font-size:5.5px;line-height:1.4;letter-spacing:.1em}
+  .admin-dashboard-foot{align-items:flex-start;flex-direction:column;gap:7px;margin-top:24px;padding-top:13px;font-size:7px;line-height:1.5}
+}
+@media(max-width:360px){
+  .admin-dashboard{padding-right:12px;padding-left:12px}
+  .admin-dashboard-heading{padding:16px 13px}
+  .admin-dashboard-heading h1{font-size:27px}
+  .admin-module-grid{grid-template-columns:1fr;gap:8px}
+  .admin-module-card{min-height:126px;padding:14px}
+  .admin-module-card h2{margin-top:8px;font-size:17px}
+  .admin-module-card p{max-width:270px;font-size:9px}
+  .admin-module-card>small{margin-top:8px;font-size:6px}
+}
+@media(prefers-reduced-motion:reduce){.admin-module-card{transition:none}}

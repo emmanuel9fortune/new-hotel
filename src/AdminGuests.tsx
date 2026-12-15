@@ -43,13 +43,13 @@ export default function AdminGuests({ user, onSignOut }: { user: AdminSessionUse
       <a href="/admin/" className="admin-top-brand"><img src={`${siteConfig.assetsBaseUrl}/2026/05/regalempirelogo_nobg-255x255.webp`} alt="" /><span>REGAL EMPIRE <small>HOTEL OPERATIONS</small></span></a>
       <div className="admin-top-user"><span className="admin-user-avatar">{user.firstName.slice(0, 1)}{user.lastName.slice(0, 1)}</span><span className="admin-user-name">{user.firstName} {user.lastName}<small>{user.isSuperAdministrator ? "SUPER ADMINISTRATOR" : user.roles.join(" · ").replaceAll("_", " ").toUpperCase()}</small></span><a href="/admin/">Dashboard</a><button type="button" onClick={onSignOut}>Sign out ↗</button></div>
     </header>
-    <AdminMenuBar />
+    <AdminMenuBar user={user} />
     <section className="guests-page">
       <a className="inventory-back-link" href="/admin/">← STAFF DASHBOARD</a>
       <div className="guests-heading"><div><p className="admin-eyebrow">HOTEL OPERATIONS · GUEST RELATIONS</p><h1>Guest management</h1><p>Guest profiles, contact details, and a complete history of recorded stays.</p></div><a className="inventory-secondary-button" href="/admin/bookings/">VIEW RESERVATIONS ↗</a></div>
       <div className="guests-stats"><article><span>GUEST PROFILES</span><b>{guests.length}</b></article><article><span>WITH A RECORDED STAY</span><b>{guestsWithStays}</b></article><article><span>LINKED RESERVATIONS</span><b>{totalStays}</b></article></div>
       {error && <div className="guests-alert" role="alert">{error}<button type="button" onClick={() => window.location.reload()}>RETRY</button></div>}
-      <section className="guests-list-card"><div className="guests-list-heading"><div><p className="admin-eyebrow">GUEST DIRECTORY</p><h2>Guest profiles</h2></div><label className="guests-search"><span>⌕</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name, email, phone or booking" aria-label="Search guests" /></label></div>
+      <section className="guests-list-card" data-tour="guest-list"><div className="guests-list-heading"><div><p className="admin-eyebrow">GUEST DIRECTORY</p><h2>Guest profiles</h2></div><label className="guests-search" data-tour="guest-search"><span>⌕</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name, email, phone or booking" aria-label="Search guests" /></label></div>
         {loading ? <div className="guests-empty"><span className="admin-spinner" />Loading guest records…</div> : filtered.length ? <div className="guests-table-wrap"><table className="guests-table"><thead><tr><th>GUEST</th><th>CONTACT</th><th>STAYS</th><th>MOST RECENT ROOM</th><th></th></tr></thead><tbody>{filtered.map((guest) => {
           const latest = guest.stays[0];
           const name = `${guest.firstName} ${guest.lastName}`.trim();

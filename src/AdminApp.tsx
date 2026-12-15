@@ -9,7 +9,10 @@ import AdminOperations from "./AdminOperations";
 import AdminSiteSettings from "./AdminSiteSettings";
 import AdminFinance from "./AdminFinance";
 import AdminMenuBar from "./AdminMenuBar";
+import AdminStaffAccess, { AdminInviteAccept } from "./AdminStaffAccess";
+import AdminSecurity from "./AdminSecurity";
 import "./admin.css";
+import "./admin-overview-mobile.css";
 
 type SessionUser = {
   id: string;
@@ -28,11 +31,17 @@ const adminModules = [
   ["02", "Reservations", "Booking requests, confirmation, check-in and check-out"],
   ["03", "Guests", "Guest profiles, stay history and contact details"],
   ["04", "Payments", "Gateway settings, transactions and refund records"],
-  ["05", "Hotel operations", "Housekeeping tasks, maintenance and staff access"],
+  ["05", "Hotel operations", "Housekeeping tasks and maintenance workflows"],
+  ["06", "Staff access", "Create staff accounts, assign roles and manage permissions"],
   ["07", "Refund management", "Process refunds manually and record verified outcomes"],
   ["08", "Finance & analytics", "Revenue, completed refunds, payment trends and financial follow-up"],
   ["09", "Site settings", "Hotel profile, media and public site information"],
 ];
+const modulePermissions: Record<string, string[]> = {
+  "01": ["rooms.read"], "02": ["bookings.read"], "03": ["guests.read"], "04": ["gateways.manage"],
+  "05": ["housekeeping.read", "maintenance.read"], "06": ["staff.manage"],
+  "07": ["payments.read"], "08": ["payments.read"], "09": ["settings.manage"],
+};
 
 export default function AdminApp() {
   const [session, setSession] = useState<SessionUser | null>(null);
@@ -118,6 +127,8 @@ export default function AdminApp() {
     }
   }
 
+  if (window.location.pathname.startsWith("/admin/accept-invite")) return <AdminInviteAccept />;
+
   if (loading) return <main className="admin-loading"><span className="admin-spinner" />Loading secure staff portal</main>;
 
   if (!session) return <main className="admin-auth-page">
@@ -152,12 +163,25 @@ export default function AdminApp() {
     </section>
   </main>;
 
+  const canOpen = (...permissions: string[]) => session.isSuperAdministrator || permissions.some((permission) => session.permissions.includes(permission));
+  const requestedPage = window.location.pathname;
+  const requiredPagePermissions: Array<[string, string[]]> = [
+    ["/admin/inventory", ["rooms.read"]], ["/admin/bookings", ["bookings.read"]], ["/admin/guests", ["guests.read"]],
+    ["/admin/operations", ["housekeeping.read", "maintenance.read"]], ["/admin/staff", ["staff.manage"]],
+    ["/admin/settings", ["settings.manage"]], ["/admin/finance", ["payments.read"]], ["/admin/refunds", ["payments.read"]],
+    ["/admin/payments", ["gateways.manage"]],
+  ];
+  const restrictedPage = requiredPagePermissions.find(([prefix]) => requestedPage.startsWith(prefix));
+  if (restrictedPage && !canOpen(...restrictedPage[1])) return <main className="admin-shell"><header className="admin-topbar"><a href="/admin/" className="admin-top-brand"><img src={`${siteConfig.assetsBaseUrl}/2026/05/regalempirelogo_nobg-255x255.webp`} alt=""/><span>REGAL EMPIRE <small>HOTEL OPERATIONS</small></span></a><div className="admin-top-user"><span>{session.firstName} {session.lastName}</span><button type="button" onClick={() => void signOut()}>Sign out ↗</button></div></header><AdminMenuBar user={session}/><section className="admin-dashboard"><p className="admin-eyebrow">ACCESS RESTRICTED</p><h1>You don’t have access to this page.</h1><p>Your account has not been assigned the permission needed to open this section.</p><a className="admin-access-primary" href="/admin/">RETURN TO YOUR DASHBOARD ↗</a></section></main>;
+
   if (window.location.pathname.startsWith("/admin/inventory")) {
     return <AdminInventory user={session} onSignOut={() => void signOut()} signingOut={busy} />;
   }
   if (window.location.pathname.startsWith("/admin/bookings")) return <AdminReservations user={session} onSignOut={() => void signOut()} />;
   if (window.location.pathname.startsWith("/admin/guests")) return <AdminGuests user={session} onSignOut={() => void signOut()} />;
   if (window.location.pathname.startsWith("/admin/operations")) return <AdminOperations user={session} onSignOut={() => void signOut()} />;
+  if (window.location.pathname.startsWith("/admin/staff")) return <AdminStaffAccess user={session} onSignOut={() => void signOut()} />;
+  if (window.location.pathname.startsWith("/admin/security")) return <AdminSecurity user={session} onSignOut={() => void signOut()} />;
   if (window.location.pathname.startsWith("/admin/settings")) return <AdminSiteSettings user={session} onSignOut={() => void signOut()} />;
   if (window.location.pathname.startsWith("/admin/finance")) return <AdminFinance user={session} onSignOut={() => void signOut()} />;
   if (window.location.pathname.startsWith("/admin/refunds")) return <AdminRefunds user={session} onSignOut={() => void signOut()} />;
@@ -168,13 +192,13 @@ export default function AdminApp() {
       <a href="/" className="admin-top-brand"><img src={`${siteConfig.assetsBaseUrl}/2026/05/regalempirelogo_nobg-255x255.webp`} alt="" /><span>REGAL EMPIRE <small>HOTEL OPERATIONS</small></span></a>
       <div className="admin-top-user"><span className="admin-user-avatar">{session.firstName.slice(0, 1)}{session.lastName.slice(0, 1)}</span><span className="admin-user-name">{session.firstName} {session.lastName}<small>{session.isSuperAdministrator ? "SUPER ADMINISTRATOR" : session.roles.join(" · ").replaceAll("_", " ").toUpperCase()}</small></span><button type="button" onClick={() => void signOut()} disabled={busy}>Sign out ↗</button></div>
     </header>
-    <AdminMenuBar />
+    <AdminMenuBar user={session}/>
     <section className="admin-dashboard">
       <p className="admin-eyebrow">HOTEL MANAGEMENT · AUCHI, EDO STATE</p>
       <div className="admin-dashboard-heading"><div><h1>Good day, {session.firstName}.</h1><p>Your secure staff portal is ready. Choose an operational area to continue.</p></div><span className="admin-secure-badge"><i /> ACCOUNT SECURE</span></div>
       {overviewFinance && <section className="admin-overview-finance"><div className="admin-overview-finance-head"><div><p className="admin-eyebrow">FINANCE SNAPSHOT · LAST 30 DAYS</p><h2>Hotel performance</h2></div><a href="/admin/finance/">VIEW FULL ANALYTICS ↗</a></div><div className="admin-overview-finance-grid">{(() => { const summary = overviewFinance.summary.find((item) => item.currencyCode === "NGN") ?? overviewFinance.summary[0]; const currency = summary?.currencyCode ?? "NGN"; const amount = (value: string | number) => `${currency} ${Number(value).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; return <><article><span>GROSS PAYMENTS</span><b>{amount(summary?.grossRevenue ?? 0)}</b><small>{summary?.successfulPayments ?? 0} successful payments</small></article><article><span>COMPLETED REFUNDS</span><b>{amount(summary?.refunds ?? 0)}</b><small>Transfers verified by staff</small></article><article><span>NET RECEIPTS</span><b>{amount(summary?.netRevenue ?? 0)}</b><small>Payments less completed refunds</small></article><a href="/admin/refunds/"><span>PENDING REFUNDS</span><b>{overviewFinance.pendingRefunds}</b><small>Requests awaiting follow-up ↗</small></a></>; })()}</div><p className="admin-overview-finance-foot">Failed payment attempts: {overviewFinance.failedPayments} <span>·</span> Figures include verified payment and refund records.</p></section>}
-      <div className="admin-module-grid">{adminModules.map(([number, title, description]) => {
-        const routes: Record<string, [string, string]> = { "01": ["/admin/inventory/", "MANAGE INVENTORY"], "02": ["/admin/bookings/", "MANAGE RESERVATIONS"], "03": ["/admin/guests/", "MANAGE GUEST PROFILES"], "04": ["/admin/payments/", "CONFIGURE PAYMENT GATEWAYS"], "05": ["/admin/operations/", "MANAGE HOTEL OPERATIONS"], "07": ["/admin/refunds/", "MANAGE REFUNDS"], "08": ["/admin/finance/", "VIEW FINANCIAL ANALYTICS"], "09": ["/admin/settings/", "EDIT HOTEL PROFILE & SITE LINKS"] };
+      <div className="admin-module-grid">{adminModules.filter(([number]) => canOpen(...(modulePermissions[number] ?? []))).map(([number, title, description]) => {
+        const routes: Record<string, [string, string]> = { "01": ["/admin/inventory/", "MANAGE INVENTORY"], "02": ["/admin/bookings/", "MANAGE RESERVATIONS"], "03": ["/admin/guests/", "MANAGE GUEST PROFILES"], "04": ["/admin/payments/", "CONFIGURE PAYMENT GATEWAYS"], "05": ["/admin/operations/", "MANAGE HOTEL OPERATIONS"], "06": ["/admin/staff/", "MANAGE STAFF & ACCESS"], "07": ["/admin/refunds/", "MANAGE REFUNDS"], "08": ["/admin/finance/", "VIEW FINANCIAL ANALYTICS"], "09": ["/admin/settings/", "EDIT HOTEL PROFILE & SITE LINKS"] };
         const route = routes[number];
         const card = <article className="admin-module-card"><span className="admin-module-number">{number}</span><div><h2>{title}</h2><p>{description}</p></div><span className="admin-module-arrow">↗</span><small>{route?.[1] ?? "SETUP IN PROGRESS"}</small></article>;
         return route ? <a className="admin-module-link" href={route[0]} key={number}>{card}</a> : <Fragment key={number}>{card}</Fragment>;
