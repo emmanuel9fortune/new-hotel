@@ -18,6 +18,7 @@ import AdminServiceSales from "./AdminServiceSales";
 import AdminServiceCatalog from "./AdminServiceCatalog";
 import "./admin.css";
 import "./admin-overview-mobile.css";
+import "./admin-pms.css";
 
 type SessionUser = {
   id: string;
@@ -30,6 +31,11 @@ type SessionUser = {
 };
 type SessionResponse = { authenticated?: boolean; user?: SessionUser; error?: string; field?: "email" | "password" | "account" };
 type OverviewFinance = { summary: Array<{ currencyCode: string; grossRevenue: string; refunds: string; netRevenue: string; successfulPayments: number }>; pendingRefunds: number; failedPayments: number; error?: string };
+type OverviewBooking = { id: string; bookingReference: string; guestName: string; roomTypeName: string; roomNumbers: string[]; checkIn: string; checkOut: string; status: string; payment?: { status: string } | null };
+type OverviewRoom = { id: string; roomNumber: string; roomTypeName: string; operationalStatus: string; housekeepingStatus: string; occupancyStatus: string };
+type OverviewOps = { housekeepingTasks?: Array<{ id: string; roomNumber: string; taskType: string; priority: string; status: string }>; maintenanceRequests?: Array<{ id: string; roomNumber: string | null; locationDescription: string; priority: string; status: string }> };
+type OverviewSnapshot = { bookings?: OverviewBooking[]; rooms?: OverviewRoom[]; operations?: OverviewOps; errors: string[] };
+const hotelDate = (date = new Date()) => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Lagos", year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
 
 const adminModules = [
   ["01", "Room inventory", "Physical rooms, room types, pricing and daily availability"],
@@ -64,6 +70,7 @@ export default function AdminApp() {
   const [busy, setBusy] = useState(false);
   const [formMessage, setFormMessage] = useState("");
   const [overviewFinance, setOverviewFinance] = useState<OverviewFinance | null>(null);
+  const [overviewSnapshot, setOverviewSnapshot] = useState<OverviewSnapshot | null>(null);
 
   async function loadSession() {
     setLoading(true);
@@ -82,13 +89,21 @@ export default function AdminApp() {
   useEffect(() => { void loadSession(); }, []);
 
   useEffect(() => {
-    if (!session) { setOverviewFinance(null); return; }
+    if (!session) { setOverviewFinance(null); setOverviewSnapshot(null); return; }
     let active = true;
-    fetch(`${siteConfig.apiBaseUrl}/admin/finance/analytics?period=30d`, { credentials: "same-origin", cache: "no-store" })
-      .then(async (response) => {
-        const result = await response.json() as OverviewFinance;
-        if (response.ok && active) setOverviewFinance(result);
-      }).catch(() => undefined);
+    const canOpen = (...permissions: string[]) => session.isSuperAdministrator || permissions.some((permission) => session.permissions.includes(permission));
+    const jobs: Array<Promise<void>> = [];
+    if (canOpen("payments.read")) jobs.push(fetch(`${siteConfig.apiBaseUrl}/admin/finance/analytics?period=30d`, { credentials: "same-origin", cache: "no-store" })
+      .then(async (response) => { const result = await response.json() as OverviewFinance; if (response.ok && active) setOverviewFinance(result); }).catch(() => undefined));
+    const snapshot: OverviewSnapshot = { errors: [] };
+    const read = async <T,>(path: string): Promise<T | null> => {
+      try { const response = await fetch(`${siteConfig.apiBaseUrl}${path}`, { credentials: "same-origin", cache: "no-store" }); if (!response.ok) throw new Error(); return await response.json() as T; }
+      catch { snapshot.errors.push(path); return null; }
+    };
+    if (canOpen("bookings.read")) jobs.push(read<{ bookings?: OverviewBooking[] }>("/admin/bookings").then((result) => { if (result) snapshot.bookings = result.bookings ?? []; }));
+    if (canOpen("rooms.read")) jobs.push(read<{ rooms?: OverviewRoom[] }>("/admin/inventory").then((result) => { if (result) snapshot.rooms = result.rooms ?? []; }));
+    if (canOpen("housekeeping.read", "maintenance.read")) jobs.push(read<OverviewOps>("/admin/operations").then((result) => { if (result) snapshot.operations = result; }));
+    void Promise.all(jobs).then(() => { if (active) setOverviewSnapshot(snapshot); });
     return () => { active = false; };
   }, [session?.id]);
 
@@ -205,6 +220,26 @@ export default function AdminApp() {
   if (window.location.pathname.startsWith("/admin/service-sales")) return <AdminServiceSales user={session} onSignOut={() => void signOut()} />;
   if (window.location.pathname.startsWith("/admin/service-catalog")) return <AdminServiceCatalog user={session} onSignOut={() => void signOut()} />;
 
+  const today = hotelDate();
+  const dashboardBookings = overviewSnapshot?.bookings ?? [];
+  const dashboardRooms = overviewSnapshot?.rooms ?? [];
+  const arrivals = dashboardBookings.filter((booking) => booking.checkIn === today && ["confirmed", "pending_payment"].includes(booking.status));
+  const departures = dashboardBookings.filter((booking) => booking.checkOut === today && booking.status === "checked_in");
+  const inHouse = dashboardBookings.filter((booking) => booking.status === "checked_in");
+  const pendingBookingPayments = dashboardBookings.filter((booking) => booking.status === "pending_payment");
+  const openTasks = (overviewSnapshot?.operations?.housekeepingTasks ?? []).filter((task) => !["completed", "cancelled"].includes(task.status));
+  const openMaintenance = (overviewSnapshot?.operations?.maintenanceRequests ?? []).filter((request) => !["resolved", "cancelled"].includes(request.status));
+  const availableRooms = dashboardRooms.filter((room) => room.occupancyStatus === "available").length;
+  const occupiedRooms = dashboardRooms.filter((room) => room.occupancyStatus === "occupied").length;
+  const reservedRooms = dashboardRooms.filter((room) => room.occupancyStatus === "reserved").length;
+  const serviceQuickHref = canOpen("service_sales.read") ? "/admin/service-sales/" : canOpen("folios.read") ? "/admin/folios/" : canOpen("payments.read") ? "/admin/expenses/" : "";
+  const quickActions = [
+    canOpen("bookings.read") && { href: "/admin/bookings/", label: "Front desk", detail: "Reservations & check-in", icon: "⌂" },
+    canOpen("rooms.read") && { href: "/admin/inventory/", label: "Room board", detail: "Inventory & room readiness", icon: "▦" },
+    serviceQuickHref && { href: serviceQuickHref, label: serviceQuickHref.includes("service-sales") ? "Record service sale" : serviceQuickHref.includes("folios") ? "Guest billing" : "Expenses", detail: "Open daily transactions", icon: "＋" },
+    canOpen("housekeeping.read", "maintenance.read") && { href: "/admin/operations/", label: "Operations", detail: "Housekeeping & maintenance", icon: "⚒" },
+  ].filter((action): action is { href: string; label: string; detail: string; icon: string } => Boolean(action));
+
   return <main className="admin-shell">
     <header className="admin-topbar">
       <a href="/" className="admin-top-brand"><img src={`${siteConfig.assetsBaseUrl}/2026/05/regalempirelogo_nobg-255x255.webp`} alt="" /><span>REGAL EMPIRE <small>HOTEL OPERATIONS</small></span></a>
@@ -212,9 +247,19 @@ export default function AdminApp() {
     </header>
     <AdminMenuBar user={session}/>
     <section className="admin-dashboard">
-      <p className="admin-eyebrow">HOTEL MANAGEMENT · AUCHI, EDO STATE</p>
-      <div className="admin-dashboard-heading"><div><h1>Good day, {session.firstName}.</h1><p>Your secure staff portal is ready. Choose an operational area to continue.</p></div><span className="admin-secure-badge"><i /> ACCOUNT SECURE</span></div>
+      <p className="admin-eyebrow">REGAL EMPIRE · HOTEL OPERATIONS · {new Intl.DateTimeFormat("en-NG", { timeZone: "Africa/Lagos", weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(new Date()).toUpperCase()}</p>
+      <div className="admin-dashboard-heading"><div><span className="pms-kicker">{session.isSuperAdministrator ? "PROPERTY COMMAND CENTER" : "PROPERTY OPERATIONS"}</span><h1>Good day, {session.firstName}.</h1><p>{session.isSuperAdministrator ? "Your hotel at a glance. Review today’s activity and move straight into the work that needs attention." : "Here is today’s hotel activity and your most used work areas."}</p></div><span className="admin-secure-badge"><i /> {session.isSuperAdministrator ? "SUPER ADMIN" : "SECURE STAFF PORTAL"}</span></div>
+      {!!quickActions.length && <section className="pms-quick-actions" aria-label="Quick actions"><div className="pms-section-title"><div><p className="admin-eyebrow">QUICK ACCESS</p><h2>Start with a task</h2></div></div><div className="pms-action-grid">{quickActions.map((action) => <a href={action.href} key={action.href}><span className="pms-action-icon" aria-hidden="true">{action.icon}</span><span><b>{action.label}</b><small>{action.detail}</small></span><i aria-hidden="true">↗</i></a>)}</div></section>}
+      {(canOpen("bookings.read") || canOpen("rooms.read") || canOpen("housekeeping.read", "maintenance.read")) && <section className="pms-operations-overview"><div className="pms-section-title"><div><p className="admin-eyebrow">LIVE PROPERTY STATUS</p><h2>Today at the hotel</h2></div><a href={canOpen("bookings.read") ? "/admin/bookings/" : "/admin/operations/"}>OPEN OPERATIONS ↗</a></div><div className="pms-kpi-grid">
+        {canOpen("rooms.read") && <article className="pms-kpi pms-kpi-rooms"><span>ROOMS IN INVENTORY</span><b>{overviewSnapshot ? dashboardRooms.length : "—"}</b><small>{overviewSnapshot ? `${availableRooms} available · ${occupiedRooms} occupied · ${reservedRooms} reserved` : "Loading room board…"}</small><div className="pms-room-meter" aria-label={`${occupiedRooms} rooms occupied`}><i style={{ width: `${dashboardRooms.length ? Math.min(100, Math.round((occupiedRooms + reservedRooms) / dashboardRooms.length * 100)) : 0}%` }} /></div></article>}
+        {canOpen("bookings.read") && <article className="pms-kpi pms-kpi-arrivals"><span>ARRIVALS TODAY</span><b>{overviewSnapshot ? arrivals.length : "—"}</b><small>{overviewSnapshot ? `${arrivals.filter((booking) => booking.status === "confirmed").length} confirmed · ${pendingBookingPayments.length} awaiting payment overall` : "Loading arrival list…"}</small><a href="/admin/bookings/">VIEW ARRIVALS ↗</a></article>}
+        {canOpen("bookings.read") && <article className="pms-kpi pms-kpi-departures"><span>DEPARTURES TODAY</span><b>{overviewSnapshot ? departures.length : "—"}</b><small>{overviewSnapshot ? `${inHouse.length} guests currently checked in` : "Loading departure list…"}</small><a href="/admin/bookings/">OPEN FRONT DESK ↗</a></article>}
+        {canOpen("housekeeping.read", "maintenance.read") && <article className="pms-kpi pms-kpi-tasks"><span>OPEN OPERATIONS</span><b>{overviewSnapshot?.operations ? openTasks.length + openMaintenance.length : "—"}</b><small>{overviewSnapshot?.operations ? `${openTasks.length} housekeeping · ${openMaintenance.length} maintenance` : "Loading work queue…"}</small><a href="/admin/operations/">REVIEW WORK QUEUE ↗</a></article>}
+      </div></section>}
+      {canOpen("bookings.read") && <section className="pms-stays-panel"><div className="pms-section-title"><div><p className="admin-eyebrow">FRONT DESK</p><h2>Arrivals &amp; departures</h2></div><a href="/admin/bookings/">ALL RESERVATIONS ↗</a></div><div className="pms-stay-columns"><div><div className="pms-stay-column-title"><b>Arriving today</b><span>{arrivals.length}</span></div>{!overviewSnapshot ? <p className="pms-empty-state">Loading today’s arrivals…</p> : arrivals.length ? arrivals.slice(0, 4).map((booking) => <article className="pms-stay-row" key={booking.id}><span className="pms-stay-avatar">{booking.guestName.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase()}</span><div><b>{booking.guestName}</b><small>{booking.roomTypeName}{booking.roomNumbers.length ? ` · ${booking.roomNumbers.join(", ")}` : " · Room assignment needed"}</small></div><span className={`pms-status pms-status-${booking.status}`}>{booking.status.replaceAll("_", " ")}</span></article>) : <p className="pms-empty-state">No arrivals scheduled for today.</p>}</div><div><div className="pms-stay-column-title"><b>Departing today</b><span>{departures.length}</span></div>{!overviewSnapshot ? <p className="pms-empty-state">Loading today’s departures…</p> : departures.length ? departures.slice(0, 4).map((booking) => <article className="pms-stay-row" key={booking.id}><span className="pms-stay-avatar pms-stay-avatar-out">{booking.guestName.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase()}</span><div><b>{booking.guestName}</b><small>{booking.roomTypeName}{booking.roomNumbers.length ? ` · Room ${booking.roomNumbers.join(", ")}` : ""}</small></div><span className="pms-status pms-status-checked_in">CHECK OUT</span></article>) : <p className="pms-empty-state">No departures scheduled for today.</p>}</div></div></section>}
       {overviewFinance && <section className="admin-overview-finance"><div className="admin-overview-finance-head"><div><p className="admin-eyebrow">FINANCE SNAPSHOT · LAST 30 DAYS</p><h2>Hotel performance</h2></div><a href="/admin/finance/">VIEW FULL ANALYTICS ↗</a></div><div className="admin-overview-finance-grid">{(() => { const summary = overviewFinance.summary.find((item) => item.currencyCode === "NGN") ?? overviewFinance.summary[0]; const currency = summary?.currencyCode ?? "NGN"; const amount = (value: string | number) => `${currency} ${Number(value).toLocaleString("en-NG", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; return <><article><span>GROSS RECEIPTS</span><b>{amount(summary?.grossRevenue ?? 0)}</b><small>{summary?.successfulPayments ?? 0} successful receipts</small></article><article><span>COMPLETED REFUNDS</span><b>{amount(summary?.refunds ?? 0)}</b><small>Transfers verified by staff</small></article><article><span>NET RECEIPTS</span><b>{amount(summary?.netRevenue ?? 0)}</b><small>Receipts less completed refunds</small></article><a href="/admin/refunds/"><span>PENDING REFUNDS</span><b>{overviewFinance.pendingRefunds}</b><small>Requests awaiting follow-up ↗</small></a></>; })()}</div><p className="admin-overview-finance-foot">Failed payment attempts: {overviewFinance.failedPayments} <span>·</span> Figures include verified payment and refund records.</p></section>}
+      {(overviewSnapshot?.operations && (canOpen("housekeeping.read") || canOpen("maintenance.read"))) && <section className="pms-work-panel"><div className="pms-section-title"><div><p className="admin-eyebrow">ROOM CARE &amp; UPKEEP</p><h2>Work needing attention</h2></div><a href="/admin/operations/">OPEN OPERATIONS ↗</a></div><div className="pms-work-grid">{canOpen("housekeeping.read") && <article><span className="pms-work-icon">✧</span><div><b>Housekeeping</b><small>{openTasks.length ? `${openTasks.length} tasks in progress or waiting` : "No open tasks"}</small></div><strong>{openTasks.length}</strong></article>}{canOpen("maintenance.read") && <article><span className="pms-work-icon pms-maintenance-icon">⌁</span><div><b>Maintenance</b><small>{openMaintenance.length ? `${openMaintenance.length} requests need follow-up` : "No open requests"}</small></div><strong>{openMaintenance.length}</strong></article>}</div></section>}
+      <div className="pms-module-heading"><div><p className="admin-eyebrow">PROPERTY MANAGEMENT</p><h2>Your workspaces</h2><p>Open a workspace to manage its records and daily tasks.</p></div></div>
       <div className="admin-module-grid">{adminModules.filter(([number]) => canOpen(...(modulePermissions[number] ?? []))).map(([number, title, description]) => {
         const routes: Record<string, [string, string]> = { "01": ["/admin/inventory/", "MANAGE INVENTORY"], "02": ["/admin/bookings/", "MANAGE RESERVATIONS"], "03": ["/admin/guests/", "MANAGE GUEST PROFILES"], "04": ["/admin/payments/", "CONFIGURE PAYMENT GATEWAYS"], "05": ["/admin/operations/", "MANAGE HOTEL OPERATIONS"], "06": ["/admin/staff/", "MANAGE STAFF & ACCESS"], "07": ["/admin/refunds/", "MANAGE REFUNDS"], "08": ["/admin/finance/", "VIEW FINANCIAL ANALYTICS"], "09": ["/admin/folios/", "VIEW GUEST BILLING RECORDS"], "10": ["/admin/service-sales/", "RECORD SERVICE BILLS"], "11": ["/admin/service-catalog/", "MANAGE SERVICE CATALOG & STOCK"], "12": ["/admin/expenses/", "RECORD & VIEW EXPENSES"], "13": ["/admin/settings/", "EDIT HOTEL PROFILE & SITE LINKS"] };
         const route = routes[number];
