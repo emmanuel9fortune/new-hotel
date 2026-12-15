@@ -3,7 +3,7 @@ import { and, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm
 import { getDb } from "./db/client";
 import {
   auditLogs, authSessions, bookingCancellations, bookingFinancials, bookingGuests, bookingPriceLines, bookingStatusHistory, bookings,
-  bookingGroups, bookingRooms, guests, hotelMedia, hotelProfile, housekeepingTasks, maintenanceRequests, passwordResetTokens, paymentGatewayConfigs, paymentTransactions, payments, permissions, ratePlans, refunds, rolePermissions, roomImages, roomRates, roomStatusHistory, roomTypes as roomTypesTable, rooms, roles, siteSettings, staff, superAdministrator, userRoles, users,
+  bookingGroups, bookingRooms, expenses, folioEntries, folioInvoices, folioPayments, folioRefunds, guestFolios, guests, hotelMedia, hotelProfile, housekeepingTasks, maintenanceRequests, passwordResetTokens, paymentGatewayConfigs, paymentTransactions, payments, permissions, ratePlans, refunds, rolePermissions, roomImages, roomRates, roomStatusHistory, roomTypes as roomTypesTable, rooms, roles, serviceCatalog, serviceOrders, serviceSales, serviceStockMovements, siteSettings, staff, superAdministrator, userRoles, users,
 } from "./db/schema";
 import { hashOpaqueToken, hashPassword, newOpaqueToken, verifyPasswordOrDummy } from "./auth/crypto";
 import { readSessionCookie, resolveSessionPrincipal, SESSION_DURATION_SECONDS, sessionCookie } from "./auth/session";
@@ -26,6 +26,7 @@ app.use("*", async (c, next) => {
     || (method === "POST" && /^\/admin\/bookings\/[0-9a-f-]+\/(?:confirm|cancel)$/i.test(pathname))
     || (method === "POST" && /^\/admin\/payments\/[0-9a-f-]+\/refunds$/i.test(pathname))
     || (method === "POST" && /^\/admin\/refunds\/[0-9a-f-]+\/manual-outcome$/i.test(pathname))
+    || (method === "POST" && /^\/admin\/folios\/[0-9a-f-]+\/(?:entries|payments|close)$/i.test(pathname))
     || (method === "POST" && ["/admin/access/staff", "/admin/access/roles"].includes(pathname))
     || (method === "PATCH" && /^\/admin\/access\/(?:staff|roles)\/[0-9a-f-]+$/i.test(pathname))
     || (method === "POST" && /^\/admin\/access\/staff\/[0-9a-f-]+\/invite$/i.test(pathname))
@@ -36,7 +37,7 @@ app.use("*", async (c, next) => {
     if (!principal) return;
     const segments = pathname.split("/").filter(Boolean);
     const rootEntity = segments[1] ?? "admin";
-    const entityType = ({ "site-settings": "hotel_profile", "site-media": "hotel_media", "payment-gateways": "payment_gateway", "room-types": "room_type", "housekeeping-tasks": "housekeeping_task", "maintenance-requests": "maintenance_request", payments: "payment", bookings: "booking", rooms: "room", refunds: "refund" } as Record<string, string>)[rootEntity] ?? rootEntity.replaceAll("-", "_");
+    const entityType = ({ "site-settings": "hotel_profile", "site-media": "hotel_media", "payment-gateways": "payment_gateway", "room-types": "room_type", "housekeeping-tasks": "housekeeping_task", "maintenance-requests": "maintenance_request", "service-sales": "service_sale", "service-catalog": "service_catalog_item", "service-stock": "service_stock_movement", expenses: "expense", access: "staff_account", payments: "payment", bookings: "booking", rooms: "room", refunds: "refund" } as Record<string, string>)[rootEntity] ?? rootEntity.replaceAll("-", "_");
     const entityId = segments.find((segment) => /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(segment)) ?? null;
     const requestId = c.req.header("cf-ray")?.slice(0, 100) || crypto.randomUUID();
     const ipAddress = c.req.header("cf-connecting-ip") ?? null;
@@ -58,6 +59,15 @@ function noStore(c: Context<{ Bindings: Env }>) {
   c.header("Pragma", "no-cache");
 }
 
+function guestBillingDatabaseError(error: unknown) {
+  const candidate = error as { code?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const code = String(candidate?.code ?? candidate?.cause?.code ?? "");
+  const message = String(candidate?.message ?? candidate?.cause?.message ?? "");
+  return code === "42P01" && /guest_folios|folio_entries|folio_payments|folio_refunds|folio_invoices/i.test(message)
+    ? "Guest billing database setup is pending. Apply migration 0012_guest_folios.sql, then refresh this page."
+    : null;
+}
+
 async function staffAccess(c: Context<{ Bindings: Env }>, permissionKey: string) {
   const principal = await resolveSessionPrincipal(c.env.HYPERDRIVE.connectionString, readSessionCookie(c.req.header("cookie")));
   if (!principal) return { principal: null, db: null, allowed: false };
@@ -75,6 +85,36 @@ async function staffAccess(c: Context<{ Bindings: Env }>, permissionKey: string)
 }
 
 const isUuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+
+function allocateMoneyCents(totalCents: number, weights: number[], capacities?: number[]): number[] {
+  const allocated = weights.map(() => 0);
+  let remaining = totalCents;
+  while (remaining > 0) {
+    const active = weights.map((_, i) => i).filter((i) => (capacities?.[i] ?? Number.MAX_SAFE_INTEGER) > allocated[i] && weights[i] > 0);
+    if (!active.length) throw new Error("Unable to allocate order adjustment across service items.");
+    const weightTotal = active.reduce((sum, i) => sum + weights[i], 0);
+    const shares = active.map((i) => ({ i, exact: remaining * weights[i] / weightTotal }));
+    let applied = 0;
+    for (const { i, exact } of shares) {
+      const capacity = (capacities?.[i] ?? Number.MAX_SAFE_INTEGER) - allocated[i];
+      const cents = Math.min(capacity, Math.floor(exact));
+      allocated[i] += cents;
+      applied += cents;
+    }
+    remaining -= applied;
+    if (!remaining) break;
+    let pennyApplied = 0;
+    for (const { i } of shares.sort((a, b) => (b.exact - Math.floor(b.exact)) - (a.exact - Math.floor(a.exact)))) {
+      if (!remaining) break;
+      if ((capacities?.[i] ?? Number.MAX_SAFE_INTEGER) <= allocated[i]) continue;
+      allocated[i] += 1;
+      remaining -= 1;
+      pennyApplied += 1;
+    }
+    if (!applied && !pennyApplied) throw new Error("Unable to allocate order adjustment across service items.");
+  }
+  return allocated;
+}
 const roomOperationalStatuses = ["operational", "out_of_service", "maintenance"] as const;
 const roomHousekeepingStatuses = ["clean", "dirty", "in_progress", "inspected"] as const;
 const imageMimeTypes: Record<string, string> = { jpg: "image/jpeg", png: "image/png", webp: "image/webp", mp4: "video/mp4", webm: "video/webm" };
@@ -501,11 +541,11 @@ app.post("/auth/login", async (c) => {
     const userAgent = (c.req.header("user-agent") ?? "").slice(0, 500) || null;
     await db.transaction(async (tx) => {
       await tx.update(users).set({ failedLoginCount: 0, lockedUntil: null, lastLoginAt: new Date(), updatedAt: new Date() }).where(eq(users.id, user.id));
-      await tx.insert(authSessions).values({
+      const [createdSession] = await tx.insert(authSessions).values({
         userId: user.id, refreshTokenHash: await hashOpaqueToken(token), expiresAt,
         lastUsedAt: new Date(), ipAddress, userAgent,
-      });
-      await tx.insert(auditLogs).values({ actorUserId: user.id, action: "staff.session.login.succeeded", entityType: "staff_session", ipAddress, afterData: { userAgent } });
+      }).returning({ id: authSessions.id });
+      await tx.insert(auditLogs).values({ actorUserId: user.id, action: "staff.session.login.succeeded", entityType: "staff_session", entityId: createdSession.id, ipAddress, requestId: c.req.header("cf-ray")?.slice(0, 100) ?? null, afterData: { userAgent } });
     });
     c.header("Set-Cookie", sessionCookie(token, new URL(c.req.url).protocol === "https:"), { append: true });
     return c.json({ authenticated: true });
@@ -548,11 +588,13 @@ app.post("/auth/logout", async (c) => {
     if (token) {
       const db = getDb(c.env.HYPERDRIVE.connectionString);
       const principal = await resolveSessionPrincipal(c.env.HYPERDRIVE.connectionString, token);
+      const ipAddress = c.req.header("cf-connecting-ip") ?? null;
+      const userAgent = (c.req.header("user-agent") ?? "").slice(0, 500) || null;
       await db.transaction(async (tx) => {
-        await tx.update(authSessions).set({ revokedAt: new Date() }).where(and(
+        const [revokedSession] = await tx.update(authSessions).set({ revokedAt: new Date() }).where(and(
           eq(authSessions.refreshTokenHash, await hashOpaqueToken(token)), isNull(authSessions.revokedAt),
-        ));
-        if (principal) await tx.insert(auditLogs).values({ actorUserId: principal.userId, action: "staff.session.logout.succeeded", entityType: "staff_session" });
+        )).returning({ id: authSessions.id });
+        if (principal && revokedSession) await tx.insert(auditLogs).values({ actorUserId: principal.userId, action: "staff.session.logout.succeeded", entityType: "staff_session", entityId: revokedSession.id, ipAddress, requestId: c.req.header("cf-ray")?.slice(0, 100) ?? null, afterData: { userAgent } });
       });
     }
     c.header("Set-Cookie", sessionCookie("", new URL(c.req.url).protocol === "https:", 0), { append: true });
@@ -665,6 +707,44 @@ app.get("/admin/access", async (c) => {
   } catch (error) {
     console.error("Staff access roster failed", error);
     return c.json({ error: "Staff access records are temporarily unavailable." }, 503);
+  }
+});
+
+app.get("/admin/access/staff-activity", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "staff.manage");
+  if (!access.principal) return c.json({ error: "Sign in to view staff activity." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to monitor staff activity." }, 403);
+  try {
+    const db = access.db;
+    const now = new Date();
+    const staffId = c.req.query("staffId") ?? "";
+    const eventType = c.req.query("event") ?? "all";
+    const startDate = c.req.query("startDate") ?? "";
+    const endDate = c.req.query("endDate") ?? "";
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    const validDate = (value: string) => datePattern.test(value) && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+    if ((staffId && !isUuid(staffId)) || !["all","login","logout"].includes(eventType) || (startDate && !validDate(startDate)) || (endDate && !validDate(endDate)) || (startDate && endDate && startDate > endDate)) return c.json({ error: "Choose a valid staff member, event type, and date range." }, 400);
+    const [staffOptions, activeSessions] = await Promise.all([
+      db.select({ id: users.id, firstName: staff.firstName, lastName: staff.lastName, email: users.email, department: staff.department }).from(staff).innerJoin(users, eq(users.id, staff.userId)).orderBy(staff.firstName, staff.lastName).limit(500),
+      db.select({ sessionId: authSessions.id, userId: users.id, firstName: staff.firstName, lastName: staff.lastName, email: users.email, department: staff.department, accountStatus: users.accountStatus, signedInAt: authSessions.createdAt, lastActiveAt: authSessions.lastUsedAt, expiresAt: authSessions.expiresAt, ipAddress: authSessions.ipAddress, userAgent: authSessions.userAgent })
+        .from(authSessions).innerJoin(users, eq(users.id, authSessions.userId)).leftJoin(staff, eq(staff.userId, users.id))
+        .where(and(isNull(authSessions.revokedAt), gt(authSessions.expiresAt, now), eq(users.accountStatus, "active"), ...(staffId ? [eq(authSessions.userId, staffId)] : [])))
+        .orderBy(sql`${authSessions.lastUsedAt} DESC NULLS LAST`).limit(200),
+    ]);
+    const eventConditions = [
+      inArray(auditLogs.action, eventType === "login" ? ["staff.session.login.succeeded"] : eventType === "logout" ? ["staff.session.logout.succeeded"] : ["staff.session.login.succeeded", "staff.session.logout.succeeded"]),
+      ...(staffId ? [eq(auditLogs.actorUserId, staffId)] : []),
+      ...(startDate ? [gte(auditLogs.createdAt, new Date(`${startDate}T00:00:00+01:00`))] : []),
+      ...(endDate ? [lt(auditLogs.createdAt, new Date(new Date(`${endDate}T00:00:00+01:00`).getTime() + 24 * 60 * 60 * 1000))] : []),
+    ];
+    const events = await db.select({ id: auditLogs.id, action: auditLogs.action, createdAt: auditLogs.createdAt, ipAddress: auditLogs.ipAddress, userAgent: sql<string | null>`${auditLogs.afterData}->>'userAgent'`, firstName: staff.firstName, lastName: staff.lastName, email: users.email, department: staff.department })
+      .from(auditLogs).leftJoin(users, eq(users.id, auditLogs.actorUserId)).leftJoin(staff, eq(staff.userId, auditLogs.actorUserId))
+      .where(and(...eventConditions)).orderBy(sql`${auditLogs.createdAt} DESC`).limit(500);
+    return c.json({ activeSessions, events, staff: staffOptions });
+  } catch (error) {
+    console.error("Staff activity could not be loaded", error);
+    return c.json({ error: "Staff sign-in activity is temporarily unavailable." }, 503);
   }
 });
 
@@ -1538,9 +1618,18 @@ app.post("/checkout/verify", async (c) => {
       await tx.update(payments).set({ status: "successful", receivedAt: now, updatedAt: now }).where(eq(payments.id, payment.paymentId));
       if (attempt) await tx.update(paymentTransactions).set({ status: "succeeded", providerTransactionReference: verified.providerTransactionReference || gatewayReference, responseMetadata: verified.response, processedAt: now }).where(eq(paymentTransactions.id, attempt.id));
       const [updatedGroup] = await tx.update(bookingGroups).set({ status: "confirmed", holdExpiresAt: null, updatedAt: now }).where(eq(bookingGroups.id, bookingGroupId)).returning({ id: bookingGroups.id, bookingReference: bookingGroups.bookingReference });
-      const children = await tx.select({ id: bookings.id }).from(bookings).where(eq(bookings.bookingGroupId, bookingGroupId));
+      const children = await tx.select({ id: bookings.id, total: bookingFinancials.grandTotal }).from(bookings).innerJoin(bookingFinancials, eq(bookingFinancials.bookingId, bookings.id)).where(eq(bookings.bookingGroupId, bookingGroupId)).orderBy(bookings.id);
       if (children.length) await tx.update(bookingRooms).set({ allocationStatus: "confirmed" }).where(and(inArray(bookingRooms.bookingId, children.map((booking) => booking.id)), eq(bookingRooms.allocationStatus, "held")));
       for (const child of children) await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: "pending_payment", newStatus: "confirmed", reason: "Payment verified by provider" });
+      let remainingCents = Math.round(Number(payment.amount) * 100);
+      const childTotal = children.reduce((sum, child) => sum + Math.round(Number(child.total) * 100), 0);
+      for (let index = 0; index < children.length; index += 1) {
+        const child = children[index];
+        const cents = index === children.length - 1 ? remainingCents : Math.min(remainingCents, Math.round(Number(payment.amount) * 100 * Math.round(Number(child.total) * 100) / Math.max(1, childTotal)));
+        remainingCents -= cents;
+        const [folio] = await tx.select({ id: guestFolios.id }).from(guestFolios).where(eq(guestFolios.bookingId, child.id)).limit(1);
+        if (folio && cents > 0) await tx.insert(folioPayments).values({ folioId: folio.id, paymentId: payment.paymentId, amount: (cents / 100).toFixed(2), currencyCode: payment.currency.trim() }).onConflictDoNothing();
+      }
       return { kind: "confirmed" as const, bookingReference: updatedGroup?.bookingReference };
     });
     if (outcome.kind === "review_required") return c.json({ status: "review_required", message: "Payment was received after the room hold ended. The room is not reserved; contact the hotel to resolve the payment." }, 200);
@@ -1981,7 +2070,7 @@ app.post("/admin/bookings/:id/confirm", async (c) => {
       if (!booking) return { error: "Reservation not found.", status: 404 };
       if (!["expired", "pending_payment"].includes(booking.status)) return { error: "Only an expired or pending reservation with a successful payment can be confirmed here.", status: 409 };
       const groupId = booking.bookingGroupId;
-      const paidRows = await tx.select({ id: payments.id, status: payments.status }).from(payments)
+      const paidRows = await tx.select({ id: payments.id, status: payments.status, amount: payments.amount, currencyCode: payments.currencyCode, bookingGroupId: payments.bookingGroupId }).from(payments)
         .where(groupId ? eq(payments.bookingGroupId, groupId) : eq(payments.bookingId, booking.id)).for("update");
       if (!paidRows.some((payment) => payment.status === "successful")) return { error: "A successful payment could not be verified for this reservation.", status: 409 };
       const childBookings = groupId
@@ -1998,6 +2087,18 @@ app.post("/admin/bookings/:id/confirm", async (c) => {
       else await tx.update(bookings).set({ status: "confirmed", holdExpiresAt: null, updatedAt: now }).where(eq(bookings.id, booking.id));
       await tx.update(bookings).set({ status: "confirmed", holdExpiresAt: null, updatedAt: now }).where(inArray(bookings.id, childIds));
       for (const child of childBookings) await tx.insert(bookingStatusHistory).values({ bookingId: child.id, oldStatus: child.status, newStatus: "confirmed", changedBy: access.principal!.userId, reason: "Staff reconciled successful payment and rechecked room availability" });
+      const childTotals = await tx.select({ bookingId: bookingFinancials.bookingId, total: bookingFinancials.grandTotal, currencyCode: bookingFinancials.currencyCode }).from(bookingFinancials).where(inArray(bookingFinancials.bookingId, childIds));
+      const totalCents = childTotals.reduce((sum, child) => sum + Math.round(Number(child.total) * 100), 0);
+      for (const payment of paidRows.filter((row) => row.status === "successful")) {
+        let remainingCents = Math.round(Number(payment.amount) * 100);
+        for (let index = 0; index < childTotals.length; index += 1) {
+          const child = childTotals[index];
+          const cents = index === childTotals.length - 1 ? remainingCents : Math.min(remainingCents, Math.round(Number(payment.amount) * 100 * Math.round(Number(child.total) * 100) / Math.max(1, totalCents)));
+          remainingCents -= cents;
+          const [folio] = await tx.select({ id: guestFolios.id }).from(guestFolios).where(eq(guestFolios.bookingId, child.bookingId)).limit(1);
+          if (folio && cents > 0) await tx.insert(folioPayments).values({ folioId: folio.id, paymentId: payment.id, amount: (cents / 100).toFixed(2), currencyCode: child.currencyCode, allocatedBy: access.principal!.userId }).onConflictDoNothing();
+        }
+      }
       await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "booking.confirmed_after_payment_review", entityType: "booking", entityId: booking.id, beforeData: { status: booking.status }, afterData: { status: "confirmed", bookingGroupId: groupId } });
       return { bookingReference: booking.bookingReference, count: childBookings.length };
     });
@@ -2103,6 +2204,488 @@ app.get("/admin/refunds", async (c) => {
   }
 });
 
+app.get("/admin/service-catalog", async (c) => {
+  noStore(c);
+  let access = await staffAccess(c, "service_catalog.read");
+  if (access.principal && !access.allowed) access = await staffAccess(c, "service_sales.read");
+  if (!access.principal) return c.json({ error: "Sign in to view the service catalog." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view the service catalog." }, 403);
+  try {
+    let departmentScope: string | null = null;
+    if (!access.principal.isSuperAdministrator) {
+      const [member] = await access.db.select({ department: staff.department }).from(staff).where(eq(staff.userId, access.principal.userId)).limit(1);
+      const source = member?.department?.toLowerCase() ?? "";
+      if (source) departmentScope = ["restaurant","bar","spa","laundry","minibar","transport","other"].find((name) => source.includes(name)) ?? null;
+    }
+    const department = c.req.query("department");
+    if (departmentScope && department && department !== departmentScope) return c.json({ error: "This account can only access its assigned service department." }, 403);
+    const filters = departmentScope ? [eq(serviceCatalog.department, departmentScope)] : department && ["restaurant","bar","spa","laundry","minibar","transport","other"].includes(department) ? [eq(serviceCatalog.department, department)] : [];
+    const items = await access.db.select().from(serviceCatalog).where(filters.length ? and(...filters) : undefined).orderBy(serviceCatalog.department, serviceCatalog.name).limit(500);
+    return c.json({ items, departmentScope });
+  } catch (error) { console.error("Service catalog load failed", error); return c.json({ error: "Service catalog is unavailable. Apply migration 0014_service_catalog_stock.sql, then refresh." }, 503); }
+});
+
+app.post("/admin/service-catalog", async (c) => {
+  const access = await staffAccess(c, "service_catalog.manage");
+  if (!access.principal) return c.json({ error: "Sign in to create a service." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage the service catalog." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const department = typeof body?.department === "string" ? body.department : "";
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const sku = typeof body?.sku === "string" ? body.sku.trim().toUpperCase() : "";
+  const description = typeof body?.description === "string" ? body.description.trim() : "";
+  const unitPrice = Number(body?.unitPrice), openingStock = Number(body?.openingStock ?? 0), reorderLevel = Number(body?.reorderLevel ?? 0);
+  const stockTracked = body?.stockTracked !== false;
+  if (!["restaurant","bar","spa","laundry","minibar","transport","other"].includes(department) || !name || name.length > 140 || sku.length > 40 || description.length > 500 || !Number.isFinite(unitPrice) || unitPrice <= 0 || Math.round(unitPrice * 100) !== unitPrice * 100 || !Number.isFinite(openingStock) || openingStock < 0 || openingStock > 999999 || !Number.isFinite(reorderLevel) || reorderLevel < 0 || reorderLevel > 999999 || (!stockTracked && openingStock !== 0)) return c.json({ error: "Enter a valid department, service name, price, and non-negative stock values." }, 400);
+  try {
+    if (!access.principal.isSuperAdministrator) {
+      const [member] = await access.db.select({ department: staff.department }).from(staff).where(eq(staff.userId, access.principal.userId)).limit(1);
+      const source = member?.department?.toLowerCase() ?? "";
+      const scope = source ? ["restaurant","bar","spa","laundry","minibar","transport","other"].find((value) => source.includes(value)) ?? null : null;
+      if (scope && department !== scope) return c.json({ error: "This account can only create services for its assigned department." }, 403);
+    }
+    const result = await access.db.transaction(async (tx) => {
+      const [item] = await tx.insert(serviceCatalog).values({ department, name, sku: sku || null, description, unitPrice: unitPrice.toFixed(2), stockTracked, stockOnHand: stockTracked ? openingStock.toFixed(3) : "0", reorderLevel: stockTracked ? reorderLevel.toFixed(3) : "0", createdBy: access.principal!.userId }).returning();
+      if (stockTracked && openingStock > 0) await tx.insert(serviceStockMovements).values({ catalogItemId: item.id, movementType: "received", quantityDelta: openingStock.toFixed(3), note: "Opening stock", createdBy: access.principal!.userId });
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "service_catalog.item.created", entityType: "service_catalog_item", entityId: item.id, afterData: { department, name, sku: sku || null, unitPrice: unitPrice.toFixed(2), openingStock } });
+      return item;
+    });
+    return c.json({ item: result }, 201);
+  } catch (error) { console.error("Service catalog create failed", error); return c.json({ error: "The service could not be created. Check whether its SKU is already in use." }, 503); }
+});
+
+app.patch("/admin/service-catalog/:id", async (c) => {
+  const access = await staffAccess(c, "service_catalog.manage");
+  if (!access.principal) return c.json({ error: "Sign in to edit a service." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage the service catalog." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const department = typeof body?.department === "string" ? body.department : "";
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const sku = typeof body?.sku === "string" ? body.sku.trim().toUpperCase() : "";
+  const description = typeof body?.description === "string" ? body.description.trim() : "";
+  const unitPrice = Number(body?.unitPrice), reorderLevel = Number(body?.reorderLevel ?? 0);
+  const stockTracked = body?.stockTracked !== false, isActive = body?.isActive !== false;
+  if (!isUuid(c.req.param("id")) || !["restaurant","bar","spa","laundry","minibar","transport","other"].includes(department) || !name || name.length > 140 || sku.length > 40 || description.length > 500 || !Number.isFinite(unitPrice) || unitPrice <= 0 || Math.round(unitPrice * 100) !== unitPrice * 100 || !Number.isFinite(reorderLevel) || reorderLevel < 0 || reorderLevel > 999999) return c.json({ error: "Enter valid service details, price, and stock alert values." }, 400);
+  try {
+    if (!access.principal.isSuperAdministrator) {
+      const [member] = await access.db.select({ department: staff.department }).from(staff).where(eq(staff.userId, access.principal.userId)).limit(1);
+      const source = member?.department?.toLowerCase() ?? "";
+      const scope = source ? ["restaurant","bar","spa","laundry","minibar","transport","other"].find((value) => source.includes(value)) ?? null : null;
+      if (scope && department !== scope) return c.json({ error: "This account can only edit services for its assigned department." }, 403);
+    }
+    const result = await access.db.transaction(async (tx) => {
+      const [item] = await tx.select().from(serviceCatalog).where(eq(serviceCatalog.id, c.req.param("id"))).for("update").limit(1);
+      if (!item) return { error: "Service item not found.", status: 404 as const };
+      if (!access.principal!.isSuperAdministrator) {
+        const [member] = await tx.select({ department: staff.department }).from(staff).where(eq(staff.userId, access.principal!.userId)).limit(1);
+        const source = member?.department?.toLowerCase() ?? "";
+        const scope = source ? ["restaurant","bar","spa","laundry","minibar","transport","other"].find((value) => source.includes(value)) ?? null : null;
+        if (scope && item.department !== scope) return { error: "This account can only edit services for its assigned department.", status: 403 as const };
+      }
+      const [updated] = await tx.update(serviceCatalog).set({ department, name, sku: sku || null, description, unitPrice: unitPrice.toFixed(2), stockTracked, reorderLevel: stockTracked ? reorderLevel.toFixed(3) : "0", isActive, updatedAt: new Date() }).where(eq(serviceCatalog.id, item.id)).returning();
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "service_catalog.item.updated", entityType: "service_catalog_item", entityId: item.id, beforeData: { department: item.department, name: item.name, sku: item.sku, unitPrice: item.unitPrice, stockTracked: item.stockTracked, reorderLevel: item.reorderLevel, isActive: item.isActive }, afterData: { department, name, sku: sku || null, unitPrice: unitPrice.toFixed(2), stockTracked, reorderLevel: stockTracked ? reorderLevel.toFixed(3) : "0", isActive } });
+      return { item: updated };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json(result);
+  } catch (error) { console.error("Service catalog update failed", error); return c.json({ error: "The service could not be updated. Check whether its SKU is already in use." }, 503); }
+});
+
+app.post("/admin/service-catalog/:id/stock", async (c) => {
+  const access = await staffAccess(c, "service_catalog.manage");
+  if (!access.principal) return c.json({ error: "Sign in to update stock." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage service stock." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const quantity = Number(body?.quantity), note = typeof body?.note === "string" ? body.note.trim() : "";
+  const movementType = typeof body?.movementType === "string" ? body.movementType : "received";
+  if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 999999 || Math.round(quantity * 1000) !== quantity * 1000 || !["received","waste","adjustment"].includes(movementType) || note.length > 240) return c.json({ error: "Enter a valid stock quantity and movement reason." }, 400);
+  const delta = movementType === "waste" ? -quantity : quantity;
+  try {
+    if (!access.principal.isSuperAdministrator) {
+      const [member] = await access.db.select({ department: staff.department }).from(staff).where(eq(staff.userId, access.principal.userId)).limit(1);
+      const source = member?.department?.toLowerCase() ?? "";
+      const scope = source ? ["restaurant","bar","spa","laundry","minibar","transport","other"].find((value) => source.includes(value)) ?? null : null;
+      if (scope) {
+        const [target] = await access.db.select({ department: serviceCatalog.department }).from(serviceCatalog).where(eq(serviceCatalog.id, c.req.param("id"))).limit(1);
+        if (!target || target.department !== scope) return c.json({ error: "This account can only update stock for its assigned department." }, 403);
+      }
+    }
+    const outcome = await access.db.transaction(async (tx) => {
+      const [item] = await tx.select().from(serviceCatalog).where(eq(serviceCatalog.id, c.req.param("id"))).for("update").limit(1);
+      if (!item) return { error: "Service item not found.", status: 404 as const };
+      if (!item.stockTracked) return { error: "Stock tracking is not enabled for this service.", status: 409 as const };
+      const nextStock = Number(item.stockOnHand) + delta;
+      if (nextStock < 0) return { error: "Stock cannot be reduced below zero.", status: 409 as const };
+      const [updated] = await tx.update(serviceCatalog).set({ stockOnHand: nextStock.toFixed(3), updatedAt: new Date() }).where(eq(serviceCatalog.id, item.id)).returning();
+      const [movement] = await tx.insert(serviceStockMovements).values({ catalogItemId: item.id, movementType, quantityDelta: delta.toFixed(3), note: note || null, createdBy: access.principal!.userId }).returning();
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: `service_stock.${movementType}`, entityType: "service_catalog_item", entityId: item.id, afterData: { movementId: movement.id, quantityDelta: delta.toFixed(3), stockOnHand: nextStock.toFixed(3), note: note || null } });
+      return { item: updated };
+    });
+    if ("error" in outcome) return c.json({ error: outcome.error }, outcome.status);
+    return c.json({ item: outcome.item });
+  } catch (error) { console.error("Service stock update failed", error); return c.json({ error: "Service stock could not be updated." }, 503); }
+});
+
+app.get("/admin/service-sales", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "service_sales.read");
+  if (!access.principal) return c.json({ error: "Sign in to view service sales." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view service sales." }, 403);
+  try {
+    let departmentScope: string | null = null;
+    if (!access.principal.isSuperAdministrator) {
+      const [member] = await access.db.select({ department: staff.department }).from(staff).where(eq(staff.userId, access.principal.userId)).limit(1);
+      const source = member?.department?.toLowerCase() ?? "";
+      if (source) departmentScope = ["restaurant","bar","spa","laundry","minibar","transport","other"].find((name) => source.includes(name)) ?? null;
+    }
+    const department = c.req.query("department");
+    if (departmentScope && department && department !== departmentScope) return c.json({ error: "This account can only access its assigned service department." }, 403);
+    const filters = departmentScope ? [eq(serviceSales.department, departmentScope)] : department && ["restaurant","bar","spa","laundry","minibar","transport","other"].includes(department) ? [eq(serviceSales.department, department)] : [];
+    const sales = await access.db.select().from(serviceSales).where(filters.length ? and(...filters) : undefined).orderBy(sql`${serviceSales.createdAt} DESC`).limit(300);
+    return c.json({ sales, departmentScope });
+  } catch (error) { console.error("Service sales list failed", error); return c.json({ error: "Service sales are temporarily unavailable. Apply migration 0013_service_sales.sql, then refresh." }, 503); }
+});
+
+app.post("/admin/service-sales", async (c) => {
+  const access = await staffAccess(c, "service_sales.manage");
+  if (!access.principal) return c.json({ error: "Sign in to record a service bill." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to record service bills." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const guestNameInput = typeof body?.guestName === "string" ? body.guestName.trim() : "";
+  const paymentStatus = body?.paymentStatus === "paid" ? "paid" : body?.paymentStatus === "unpaid" ? "unpaid" : "";
+  const paymentMethod = typeof body?.paymentMethod === "string" ? body.paymentMethod : "";
+  const discountAmount = Number(body?.discountAmount ?? 0), adjustmentAmount = Number(body?.adjustmentAmount ?? 0);
+  const folioId = typeof body?.folioId === "string" && isUuid(body.folioId) ? body.folioId : null;
+  const rawItems = Array.isArray(body?.items) ? body.items : body ? [body] : [];
+  const orderItems = rawItems.map((value) => {
+    const line = value as Record<string, unknown>;
+    return { catalogItemId: typeof line?.catalogItemId === "string" && isUuid(line.catalogItemId) ? line.catalogItemId : "", quantity: Number(line?.quantity) };
+  });
+  if (!guestNameInput || guestNameInput.length > 180 || !orderItems.length || orderItems.length > 40 || orderItems.some((line) => !line.catalogItemId || !Number.isFinite(line.quantity) || line.quantity <= 0 || line.quantity > 9999 || Math.round(line.quantity * 1000) !== line.quantity * 1000) || new Set(orderItems.map((line) => line.catalogItemId)).size !== orderItems.length || !paymentStatus || !Number.isFinite(discountAmount) || discountAmount < 0 || Math.round(discountAmount * 100) !== discountAmount * 100 || !Number.isFinite(adjustmentAmount) || adjustmentAmount < 0 || adjustmentAmount > 999999999 || Math.round(adjustmentAmount * 100) !== adjustmentAmount * 100 || (paymentStatus === "paid" && !["cash","bank_transfer","card","other"].includes(paymentMethod))) return c.json({ error: "Enter a guest name, valid order adjustments, one or more different catalog items with valid quantities, and select the payment status." }, 400);
+  try {
+    const outcome = await access.db.transaction(async (tx) => {
+      const catalogItems = new Map<string, typeof serviceCatalog.$inferSelect>();
+      for (const line of [...orderItems].sort((a, b) => a.catalogItemId.localeCompare(b.catalogItemId))) {
+        const [item] = await tx.select().from(serviceCatalog).where(eq(serviceCatalog.id, line.catalogItemId)).for("update").limit(1);
+        if (!item || !item.isActive) return { error: "One of the selected services is unavailable. Refresh the list and try again.", status: 409 as const };
+        catalogItems.set(item.id, item);
+      }
+      const items = orderItems.map((line) => ({ ...line, item: catalogItems.get(line.catalogItemId)! }));
+      if (!access.principal!.isSuperAdministrator) {
+        const [member] = await tx.select({ department: staff.department }).from(staff).where(eq(staff.userId, access.principal!.userId)).limit(1);
+        const source = member?.department?.toLowerCase() ?? "";
+        const scope = source ? ["restaurant","bar","spa","laundry","minibar","transport","other"].find((value) => source.includes(value)) ?? null : null;
+        if (scope && items.some((line) => line.item.department !== scope)) return { error: "This account can only record bills for its assigned service department.", status: 403 as const };
+      }
+      for (const line of items) {
+        if (line.item.stockTracked && Number(line.item.stockOnHand) < line.quantity) return { error: "Insufficient stock for " + line.item.name + ". Available: " + Number(line.item.stockOnHand) + ".", status: 409 as const };
+      }
+      const currencyCode = items[0].item.currencyCode.trim();
+      if (items.some((line) => line.item.currencyCode.trim() !== currencyCode)) return { error: "All items in an order must use the same currency.", status: 409 as const };
+      let guestName = guestNameInput, roomNumber: string | null = null;
+      if (folioId) {
+        const [stay] = await tx.select({ guestName: bookings.guestName, roomNumber: rooms.roomNumber, currencyCode: guestFolios.currencyCode })
+          .from(guestFolios).innerJoin(bookings, eq(bookings.id, guestFolios.bookingId)).leftJoin(bookingRooms, eq(bookingRooms.bookingId, bookings.id)).leftJoin(rooms, eq(rooms.id, bookingRooms.roomId))
+          .where(and(eq(guestFolios.id, folioId), eq(guestFolios.status, "open"), eq(bookings.status, "checked_in"))).limit(1);
+        if (!stay) return { error: "Select a guest who is currently checked in, or clear the room selection for a walk-in bill.", status: 409 as const };
+        if (stay.currencyCode.trim() !== currencyCode) return { error: "The catalog price currency does not match this guest folio.", status: 409 as const };
+        guestName = stay.guestName; roomNumber = stay.roomNumber;
+      }
+      const now = new Date();
+      const grossCents = items.map((line) => Math.round(line.quantity * Number(line.item.unitPrice) * 100));
+      if (grossCents.some((amount) => !Number.isFinite(amount) || amount <= 0)) return { error: "A catalog price is invalid for the selected quantity.", status: 409 as const };
+      const subtotalCents = grossCents.reduce((sum, amount) => sum + amount, 0);
+      const discountCents = Math.round(discountAmount * 100), adjustmentCents = Math.round(adjustmentAmount * 100);
+      if (discountCents > subtotalCents) return { error: "The order discount cannot be greater than the item subtotal.", status: 400 as const };
+      const discountAllocations = allocateMoneyCents(discountCents, grossCents, grossCents);
+      const adjustmentAllocations = allocateMoneyCents(adjustmentCents, grossCents);
+      const lineTotalsCents = grossCents.map((amount, i) => amount - discountAllocations[i] + adjustmentAllocations[i]);
+      const totalCents = lineTotalsCents.reduce((sum, amount) => sum + amount, 0);
+      const [order] = await tx.insert(serviceOrders).values({ subtotalAmount: (subtotalCents / 100).toFixed(2), discountAmount: (discountCents / 100).toFixed(2), adjustmentAmount: (adjustmentCents / 100).toFixed(2), totalAmount: (totalCents / 100).toFixed(2), currencyCode, recordedBy: access.principal!.userId }).returning();
+      const sales = [];
+      for (const [index, line] of items.entries()) {
+        const lineDiscount = discountAllocations[index], lineAdjustment = adjustmentAllocations[index];
+        const [sale] = await tx.insert(serviceSales).values({ serviceOrderId: order.id, department: line.item.department, catalogItemId: line.item.id, folioId, guestName, roomNumber, description: line.item.name, quantity: line.quantity.toFixed(3), unitAmount: line.item.unitPrice, discountAmount: (lineDiscount / 100).toFixed(2), adjustmentAmount: (lineAdjustment / 100).toFixed(2), totalAmount: (lineTotalsCents[index] / 100).toFixed(2), currencyCode, paymentStatus, paymentMethod: paymentStatus === "paid" ? paymentMethod : null, recordedBy: access.principal!.userId, paidAt: paymentStatus === "paid" ? now : null }).returning();
+        sales.push(sale);
+        if (line.item.stockTracked) {
+          const remaining = (Number(line.item.stockOnHand) - line.quantity).toFixed(3);
+          await tx.update(serviceCatalog).set({ stockOnHand: remaining, updatedAt: now }).where(eq(serviceCatalog.id, line.item.id));
+          await tx.insert(serviceStockMovements).values({ catalogItemId: line.item.id, saleId: sale.id, movementType: "sale", quantityDelta: (-line.quantity).toFixed(3), note: "Service order " + order.id, createdBy: access.principal!.userId });
+        }
+      }
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "service_sale.order.recorded", entityType: "service_order", entityId: order.id, afterData: { orderId: order.id, saleIds: sales.map((sale) => sale.id), departments: [...new Set(items.map((line) => line.item.department))], guestName, roomNumber, itemCount: sales.length, subtotalAmount: order.subtotalAmount, discountAmount: order.discountAmount, adjustmentAmount: order.adjustmentAmount, totalAmount: order.totalAmount, currencyCode, paymentStatus, paymentMethod: paymentStatus === "paid" ? paymentMethod : null } });
+      return { sales, order };
+    });
+    if ("error" in outcome) return c.json({ error: outcome.error }, outcome.status);
+    return c.json({ sales: outcome.sales, order: outcome.order, subtotalAmount: outcome.order.subtotalAmount, discountAmount: outcome.order.discountAmount, adjustmentAmount: outcome.order.adjustmentAmount, totalAmount: outcome.order.totalAmount }, 201);
+  } catch (error) { console.error("Service order recording failed", error); return c.json({ error: "The service order could not be recorded. Refresh the items and check stock." }, 503); }
+});
+app.post("/admin/service-sales/:id/collect", async (c) => {
+  const access = await staffAccess(c, "service_sales.manage");
+  if (!access.principal) return c.json({ error: "Sign in to record a service payment." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to collect service payments." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const method = typeof body?.method === "string" ? body.method : "";
+  if (!["cash","bank_transfer","card","other"].includes(method)) return c.json({ error: "Choose a valid payment method." }, 400);
+  try {
+    let departmentScope: string | null = null;
+    if (!access.principal.isSuperAdministrator) {
+      const [member] = await access.db.select({ department: staff.department }).from(staff).where(eq(staff.userId, access.principal.userId)).limit(1);
+      const source = member?.department?.toLowerCase() ?? "";
+      if (source) departmentScope = ["restaurant","bar","spa","laundry","minibar","transport","other"].find((name) => source.includes(name)) ?? null;
+    }
+    const [sale] = await access.db.update(serviceSales).set({ paymentStatus: "paid", paymentMethod: method, paidAt: new Date() })
+      .where(and(eq(serviceSales.id, c.req.param("id")), eq(serviceSales.paymentStatus, "unpaid"), ...(departmentScope ? [eq(serviceSales.department, departmentScope)] : []))).returning();
+    if (!sale) return c.json({ error: "This service bill is already paid or could not be found." }, 409);
+    await access.db.insert(auditLogs).values({ actorUserId: access.principal.userId, action: "service_sale.payment.recorded", entityType: "service_sale", entityId: sale.id, afterData: { amount: sale.totalAmount, method } });
+    return c.json({ sale });
+  } catch (error) { console.error("Service payment recording failed", error); return c.json({ error: "The service payment could not be recorded." }, 503); }
+});
+
+app.get("/admin/service-sales/occupied-guests", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "service_sales.read");
+  if (!access.principal) return c.json({ error: "Sign in to view occupied guests." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view occupied guests." }, 403);
+  const stays = await access.db.select({ folioId: guestFolios.id, guestName: bookings.guestName, roomNumber: rooms.roomNumber, bookingReference: bookings.bookingReference, currencyCode: guestFolios.currencyCode }).from(guestFolios).innerJoin(bookings, eq(bookings.id, guestFolios.bookingId)).innerJoin(bookingRooms, eq(bookingRooms.bookingId, bookings.id)).innerJoin(rooms, eq(rooms.id, bookingRooms.roomId)).where(and(eq(guestFolios.status, "open"), eq(bookings.status, "checked_in"))).orderBy(rooms.roomNumber);
+  return c.json({ stays });
+});
+
+app.get("/admin/folios", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "folios.read");
+  if (!access.principal) return c.json({ error: "Sign in to view guest bills." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view guest bills." }, 403);
+  try {
+    const rows = await access.db.select({ id: guestFolios.id, bookingId: bookings.id, bookingReference: bookings.bookingReference,
+      guestName: bookings.guestName, email: bookings.email, phone: bookings.phone, checkIn: bookings.checkIn, checkOut: bookings.checkOut,
+      bookingStatus: bookings.status, folioNumber: guestFolios.folioNumber, folioStatus: guestFolios.status, currencyCode: guestFolios.currencyCode,
+      roomTypeName: roomTypesTable.name, roomNumber: rooms.roomNumber,
+    }).from(guestFolios).innerJoin(bookings, eq(bookings.id, guestFolios.bookingId))
+      .innerJoin(roomTypesTable, eq(roomTypesTable.id, bookings.roomTypeId))
+      .leftJoin(bookingRooms, eq(bookingRooms.bookingId, bookings.id)).leftJoin(rooms, eq(rooms.id, bookingRooms.roomId))
+      .orderBy(sql`${guestFolios.openedAt} DESC`).limit(300);
+    const ids = [...new Set(rows.map((row) => row.id))];
+    const entries = ids.length ? await access.db.select({ folioId: folioEntries.folioId, amount: folioEntries.amount }).from(folioEntries).where(inArray(folioEntries.folioId, ids)) : [];
+    const allocated = ids.length ? await access.db.select({ folioId: folioPayments.folioId, amount: folioPayments.amount }).from(folioPayments).innerJoin(payments, eq(payments.id, folioPayments.paymentId)).where(and(inArray(folioPayments.folioId, ids), eq(payments.status, "successful"))) : [];
+    const returned = ids.length ? await access.db.select({ folioId: folioRefunds.folioId, amount: folioRefunds.amount }).from(folioRefunds).innerJoin(refunds, eq(refunds.id, folioRefunds.refundId)).where(and(inArray(folioRefunds.folioId, ids), eq(refunds.status, "succeeded"))) : [];
+    const money = (items: Array<{folioId:string;amount:string}>) => { const map = new Map<string,number>(); items.forEach((item) => map.set(item.folioId, (map.get(item.folioId) ?? 0) + Number(item.amount))); return map; };
+    const chargeMap = money(entries), paidMap = money(allocated), refundMap = money(returned);
+    const folios = rows.map((row) => { const charges = chargeMap.get(row.id) ?? 0, paid = paidMap.get(row.id) ?? 0, refunded = refundMap.get(row.id) ?? 0; return {
+      ...row, chargesTotal: charges.toFixed(2), amountPaid: paid.toFixed(2), refundsTotal: refunded.toFixed(2), balanceDue: (charges - paid + refunded).toFixed(2),
+    }; });
+    const unique = new Map<string, typeof folios[number]>(); folios.forEach((row) => { const prev = unique.get(row.id); unique.set(row.id, prev ? { ...prev, roomNumber: [prev.roomNumber,row.roomNumber].filter(Boolean).join(", ") } : row); });
+    return c.json({ folios: [...unique.values()] });
+  } catch (error) { console.error("Guest folio register failed", error); return c.json({ error: guestBillingDatabaseError(error) ?? "Guest bills are temporarily unavailable." }, 503); }
+});
+
+app.get("/admin/folios/:id", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "folios.read");
+  if (!access.principal) return c.json({ error: "Sign in to view this guest bill." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view guest bills." }, 403);
+  try {
+    const [folio] = await access.db.select({ id: guestFolios.id, folioNumber: guestFolios.folioNumber, status: guestFolios.status, currencyCode: guestFolios.currencyCode,
+      bookingId: bookings.id, bookingReference: bookings.bookingReference, guestName: bookings.guestName, email: bookings.email, phone: bookings.phone,
+      checkIn: bookings.checkIn, checkOut: bookings.checkOut, bookingStatus: bookings.status, roomTypeName: roomTypesTable.name,
+      openedAt: guestFolios.openedAt, closedAt: guestFolios.closedAt,
+    }).from(guestFolios).innerJoin(bookings, eq(bookings.id, guestFolios.bookingId)).innerJoin(roomTypesTable, eq(roomTypesTable.id, bookings.roomTypeId))
+      .where(eq(guestFolios.id, c.req.param("id"))).limit(1);
+    if (!folio) return c.json({ error: "Guest bill not found." }, 404);
+    const [roomsForStay, entries, allocations, refundAllocations, invoice, hotel] = await Promise.all([
+      access.db.select({ roomNumber: rooms.roomNumber }).from(bookingRooms).innerJoin(rooms, eq(rooms.id, bookingRooms.roomId)).where(eq(bookingRooms.bookingId, folio.bookingId)),
+      access.db.select().from(folioEntries).where(eq(folioEntries.folioId, folio.id)).orderBy(folioEntries.serviceDate, folioEntries.createdAt),
+      access.db.select({ amount: folioPayments.amount, currencyCode: folioPayments.currencyCode, paymentReference: payments.paymentReference, method: payments.method, status: payments.status, receivedAt: payments.receivedAt }).from(folioPayments).innerJoin(payments, eq(payments.id, folioPayments.paymentId)).where(eq(folioPayments.folioId, folio.id)).orderBy(folioPayments.createdAt),
+      access.db.select({ amount: folioRefunds.amount, currencyCode: folioRefunds.currencyCode, refundReference: refunds.refundReference, status: refunds.status, completedAt: refunds.completedAt }).from(folioRefunds).innerJoin(refunds, eq(refunds.id, folioRefunds.refundId)).where(eq(folioRefunds.folioId, folio.id)).orderBy(folioRefunds.createdAt),
+      access.db.select().from(folioInvoices).where(eq(folioInvoices.folioId, folio.id)).limit(1),
+      access.db.select({ name: hotelProfile.name, addressLine1: hotelProfile.addressLine1, addressLine2: hotelProfile.addressLine2, city: hotelProfile.city, region: hotelProfile.region, countryCode: hotelProfile.countryCode, phone: hotelProfile.phone, email: hotelProfile.email, logoUrl: hotelProfile.logoUrl }).from(hotelProfile).where(eq(hotelProfile.id, 1)).limit(1),
+    ]);
+    const chargesTotal = entries.reduce((sum, entry) => sum + Number(entry.amount), 0);
+    const amountPaid = allocations.filter((row) => row.status === "successful").reduce((sum, row) => sum + Number(row.amount), 0);
+    const refundsTotal = refundAllocations.filter((row) => row.status === "succeeded").reduce((sum, row) => sum + Number(row.amount), 0);
+    return c.json({ folio: { ...folio, hotel: hotel[0] ?? null, roomNumbers: roomsForStay.map((row) => row.roomNumber), entries, payments: allocations, refunds: refundAllocations,
+      chargesTotal: chargesTotal.toFixed(2), amountPaid: amountPaid.toFixed(2), refundsTotal: refundsTotal.toFixed(2), balanceDue: (chargesTotal - amountPaid + refundsTotal).toFixed(2), invoice: invoice[0] ?? null } });
+  } catch (error) { console.error("Guest folio detail failed", error); return c.json({ error: guestBillingDatabaseError(error) ?? "This guest bill is temporarily unavailable." }, 503); }
+});
+
+app.post("/admin/folios/:id/entries", async (c) => {
+  const access = await staffAccess(c, "folios.manage");
+  if (!access.principal) return c.json({ error: "Sign in to post a charge." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage guest bills." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const entryType = typeof body?.entryType === "string" ? body.entryType : "";
+  const category = typeof body?.category === "string" ? body.category : "";
+  const description = typeof body?.description === "string" ? body.description.trim() : "";
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  const amount = Number(body?.amount), quantity = Number(body?.quantity ?? 1);
+  const serviceDate = typeof body?.serviceDate === "string" ? body.serviceDate : new Date().toISOString().slice(0,10);
+  if (!(["in_house_charge","tax","discount","adjustment"].includes(entryType)) || !(["restaurant","bar","spa","laundry","minibar","transport","other","tax","discount","adjustment"].includes(category))
+    || !description || description.length > 240 || !Number.isFinite(amount) || amount === 0 || Math.abs(amount) > 999999999999 || Math.abs(amount * 100 - Math.round(amount * 100)) > 0.000001
+    || (entryType !== "discount" && entryType !== "adjustment" && amount < 0) || !Number.isFinite(quantity) || quantity <= 0 || quantity > 999999 || !validStayDate(serviceDate)
+    || ((entryType === "discount" || entryType === "adjustment") && !reason)) return c.json({ error: "Enter a valid amount, date, category, description, and a reason for discounts or adjustments." }, 400);
+  const signedAmount = entryType === "discount" ? -Math.abs(amount) : amount;
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [folio] = await tx.select().from(guestFolios).where(eq(guestFolios.id, c.req.param("id"))).for("update").limit(1);
+      if (!folio) return { error: "Guest bill not found.", status: 404 as const };
+      if (folio.status !== "open") return { error: "This invoice is closed. Reopen is not allowed; use an authorized correction workflow.", status: 409 as const };
+      const [booking] = await tx.select({ status: bookings.status }).from(bookings).where(eq(bookings.id, folio.bookingId)).limit(1);
+      if (!booking || !["confirmed","checked_in","checked_out"].includes(booking.status)) return { error: "Charges can only be added to a confirmed guest stay with an open folio.", status: 409 as const };
+      const [entry] = await tx.insert(folioEntries).values({ folioId: folio.id, entryType, category, description, reason: reason || undefined, serviceDate, quantity: quantity.toFixed(3), unitAmount: (Math.abs(signedAmount) / quantity).toFixed(2), amount: signedAmount.toFixed(2), currencyCode: folio.currencyCode, createdBy: access.principal!.userId }).returning();
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: `folio.${entryType}.posted`, entityType: "guest_folio", entityId: folio.id, afterData: { entryId: entry.id, category, description, amount: signedAmount.toFixed(2), reason: reason || null } });
+      return { entry };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ entry: result.entry }, 201);
+  } catch (error) { console.error("Folio charge posting failed", error); return c.json({ error: guestBillingDatabaseError(error) ?? "The charge could not be posted. Refresh the folio and try again." }, 503); }
+});
+
+app.post("/admin/folios/:id/payments", async (c) => {
+  const access = await staffAccess(c, "folios.manage");
+  if (!access.principal) return c.json({ error: "Sign in to record a payment." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage guest bills." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const amount = Number(body?.amount), method = typeof body?.method === "string" ? body.method : "";
+  if (!Number.isFinite(amount) || amount <= 0 || Math.abs(amount * 100 - Math.round(amount * 100)) > 0.000001 || !["cash","bank_transfer","card","other"].includes(method)) return c.json({ error: "Enter a positive payment amount (up to two decimal places) and choose a payment method." }, 400);
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [folio] = await tx.select().from(guestFolios).where(eq(guestFolios.id, c.req.param("id"))).for("update").limit(1);
+      if (!folio) return { error: "Guest bill not found.", status: 404 as const };
+      if (folio.status !== "open") return { error: "This invoice is closed and cannot accept payments.", status: 409 as const };
+      const entries = await tx.select({ amount: folioEntries.amount }).from(folioEntries).where(eq(folioEntries.folioId, folio.id));
+      const allocations = await tx.select({ amount: folioPayments.amount }).from(folioPayments).innerJoin(payments, eq(payments.id, folioPayments.paymentId)).where(and(eq(folioPayments.folioId, folio.id), eq(payments.status, "successful")));
+      const refundsForFolio = await tx.select({ amount: folioRefunds.amount }).from(folioRefunds).innerJoin(refunds, eq(refunds.id, folioRefunds.refundId)).where(and(eq(folioRefunds.folioId, folio.id), eq(refunds.status, "succeeded")));
+      const outstanding = entries.reduce((sum, row) => sum + Number(row.amount), 0) - allocations.reduce((sum, row) => sum + Number(row.amount), 0) + refundsForFolio.reduce((sum, row) => sum + Number(row.amount), 0);
+      if (amount - outstanding > 0.005) return { error: "Payment exceeds the current balance due.", status: 409 as const };
+      const [booking] = await tx.select({ id: bookings.id }).from(bookings).where(eq(bookings.id, folio.bookingId)).limit(1);
+      const reference = `FOL-${crypto.randomUUID().replaceAll("-", "").slice(0, 20).toUpperCase()}`;
+      const [payment] = await tx.insert(payments).values({ bookingId: booking.id, paymentReference: reference, amount: amount.toFixed(2), currencyCode: folio.currencyCode, method, status: "successful", recordedBy: access.principal!.userId, receivedAt: new Date() }).returning();
+      await tx.insert(paymentTransactions).values({ paymentId: payment.id, transactionType: "charge", status: "succeeded", idempotencyKey: `folio-payment-${payment.id}`, amount: amount.toFixed(2), currencyCode: folio.currencyCode, requestMetadata: { source: "guest_folio", method }, responseMetadata: { recordedBy: access.principal!.userId }, processedAt: new Date() });
+      await tx.insert(folioPayments).values({ folioId: folio.id, paymentId: payment.id, amount: amount.toFixed(2), currencyCode: folio.currencyCode, allocatedBy: access.principal!.userId });
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "folio.payment.recorded", entityType: "guest_folio", entityId: folio.id, afterData: { paymentReference: reference, amount: amount.toFixed(2), method } });
+      return { paymentReference: reference };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ paymentReference: result.paymentReference }, 201);
+  } catch (error) { console.error("Folio payment recording failed", error); return c.json({ error: guestBillingDatabaseError(error) ?? "The payment could not be recorded. Refresh the folio and try again." }, 503); }
+});
+
+app.post("/admin/folios/:id/close", async (c) => {
+  const access = await staffAccess(c, "folios.manage");
+  if (!access.principal) return c.json({ error: "Sign in to finalize this invoice." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to finalize invoices." }, 403);
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [folio] = await tx.select().from(guestFolios).where(eq(guestFolios.id, c.req.param("id"))).for("update").limit(1);
+      if (!folio) return { error: "Guest bill not found.", status: 404 as const };
+      const [existing] = await tx.select().from(folioInvoices).where(eq(folioInvoices.folioId, folio.id)).limit(1);
+      if (existing) return { invoice: existing };
+      if (folio.status !== "open") return { error: "This folio is already closed but has no invoice. Contact an administrator.", status: 409 as const };
+      const [booking] = await tx.select().from(bookings).where(eq(bookings.id, folio.bookingId)).limit(1);
+      if (booking?.status !== "checked_out") return { error: "Check the guest out before issuing the final invoice.", status: 409 as const };
+      const entries = await tx.select().from(folioEntries).where(eq(folioEntries.folioId, folio.id)).orderBy(folioEntries.serviceDate, folioEntries.createdAt);
+      const paymentRows = await tx.select({ amount: folioPayments.amount }).from(folioPayments).innerJoin(payments, eq(payments.id, folioPayments.paymentId)).where(and(eq(folioPayments.folioId, folio.id), eq(payments.status, "successful")));
+      const refundRows = await tx.select({ amount: folioRefunds.amount }).from(folioRefunds).innerJoin(refunds, eq(refunds.id, folioRefunds.refundId)).where(and(eq(folioRefunds.folioId, folio.id), eq(refunds.status, "succeeded")));
+      const charges = entries.filter((row) => Number(row.amount) > 0).reduce((sum, row) => sum + Number(row.amount), 0);
+      const credits = Math.abs(entries.filter((row) => Number(row.amount) < 0).reduce((sum, row) => sum + Number(row.amount), 0));
+      const paid = paymentRows.reduce((sum, row) => sum + Number(row.amount), 0), refunded = refundRows.reduce((sum, row) => sum + Number(row.amount), 0);
+      const total = charges - credits, balance = total - paid + refunded;
+      const [invoice] = await tx.insert(folioInvoices).values({ folioId: folio.id, invoiceNumber: `INV-${crypto.randomUUID().replaceAll("-", "").slice(0, 16).toUpperCase()}`, currencyCode: folio.currencyCode,
+        chargesTotal: charges.toFixed(2), creditsTotal: credits.toFixed(2), totalAmount: total.toFixed(2), amountPaid: paid.toFixed(2), refundsTotal: refunded.toFixed(2), balanceDue: balance.toFixed(2),
+        snapshot: { folioNumber: folio.folioNumber, bookingReference: booking?.bookingReference, guestName: booking?.guestName, email: booking?.email, phone: booking?.phone, checkIn: booking?.checkIn, checkOut: booking?.checkOut, entries }, issuedBy: access.principal!.userId }).returning();
+      const now = new Date();
+      await tx.update(guestFolios).set({ status: "closed", closedBy: access.principal!.userId, closedAt: now, updatedAt: now }).where(eq(guestFolios.id, folio.id));
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "folio.invoice.finalized", entityType: "guest_folio", entityId: folio.id, afterData: { invoiceNumber: invoice.invoiceNumber, totalAmount: total.toFixed(2), balanceDue: balance.toFixed(2) } });
+      return { invoice };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ invoice: result.invoice });
+  } catch (error) { console.error("Folio invoice finalization failed", error); return c.json({ error: guestBillingDatabaseError(error) ?? "The invoice could not be finalized. Refresh and try again." }, 503); }
+});
+
+app.get("/admin/finance/expenses", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "payments.read");
+  if (!access.principal) return c.json({ error: "Sign in to view expenses." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view expenses." }, 403);
+  const page = Math.max(1, Math.min(10000, Number.parseInt(c.req.query("page") ?? "1", 10) || 1));
+  const limit = 50;
+  const startDate = c.req.query("startDate")?.trim() ?? "";
+  const endDate = c.req.query("endDate")?.trim() ?? "";
+  const category = c.req.query("category")?.trim() ?? "all";
+  const status = c.req.query("status")?.trim() ?? "all";
+  const search = c.req.query("search")?.trim().slice(0, 100) ?? "";
+  const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+  const categories = ["food_supplies","beverages","utilities","maintenance","housekeeping","payroll","marketing","transport","taxes","technology","other"];
+  if ((startDate && !validDate(startDate)) || (endDate && !validDate(endDate)) || (startDate && endDate && startDate > endDate) || (status !== "all" && !["paid","pending"].includes(status)) || (category !== "all" && !categories.includes(category))) return c.json({ error: "Choose valid expense filters and dates." }, 400);
+  try {
+    const conditions = [
+      ...(startDate ? [gte(expenses.expenseDate, startDate)] : []), ...(endDate ? [lte(expenses.expenseDate, endDate)] : []),
+      ...(status !== "all" ? [eq(expenses.paymentStatus, status)] : []), ...(category !== "all" ? [eq(expenses.category, category)] : []),
+      ...(search ? [or(sql`${expenses.description} ILIKE ${`%${search}%`}`, sql`${expenses.vendor} ILIKE ${`%${search}%`}`, sql`${expenses.reference} ILIKE ${`%${search}%`}`)!] : []),
+    ];
+    const where = conditions.length ? and(...conditions) : undefined;
+    const rows = await access.db.select({ id: expenses.id, expenseDate: expenses.expenseDate, category: expenses.category, description: expenses.description, vendor: expenses.vendor, amount: expenses.amount, currencyCode: expenses.currencyCode, paymentStatus: expenses.paymentStatus, paymentMethod: expenses.paymentMethod, reference: expenses.reference, notes: expenses.notes, paidAt: expenses.paidAt, createdAt: expenses.createdAt, recordedByName: sql<string | null>`NULLIF(concat_ws(' ', ${staff.firstName}, ${staff.lastName}), '')`, recordedByEmail: users.email })
+      .from(expenses).leftJoin(users, eq(users.id, expenses.recordedBy)).leftJoin(staff, eq(staff.userId, users.id)).where(where)
+      .orderBy(sql`${expenses.expenseDate} DESC`, sql`${expenses.createdAt} DESC`).limit(limit).offset((page - 1) * limit);
+    const [total] = await access.db.select({ count: sql<number>`count(*)::int` }).from(expenses).where(where);
+    return c.json({ expenses: rows, page, pageSize: limit, total: total?.count ?? 0 });
+  } catch (error) { console.error("Expense register load failed", error); return c.json({ error: "Expense records are temporarily unavailable. Apply migration 0016_expenses.sql, then refresh." }, 503); }
+});
+
+app.post("/admin/finance/expenses", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to record an expense." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to record expenses." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const expenseDate = typeof body?.expenseDate === "string" ? body.expenseDate.trim() : "";
+  const category = typeof body?.category === "string" ? body.category.trim() : "";
+  const description = typeof body?.description === "string" ? body.description.trim() : "";
+  const vendor = typeof body?.vendor === "string" ? body.vendor.trim() : "";
+  const amount = Number(body?.amount);
+  const currencyCode = typeof body?.currencyCode === "string" ? body.currencyCode.trim().toUpperCase() : "NGN";
+  const paymentStatus = body?.paymentStatus === "pending" ? "pending" : body?.paymentStatus === "paid" ? "paid" : "";
+  const paymentMethod = typeof body?.paymentMethod === "string" ? body.paymentMethod : "";
+  const reference = typeof body?.reference === "string" ? body.reference.trim() : "";
+  const notes = typeof body?.notes === "string" ? body.notes.trim() : "";
+  const categories = ["food_supplies","beverages","utilities","maintenance","housekeeping","payroll","marketing","transport","taxes","technology","other"];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(expenseDate) || Number.isNaN(new Date(`${expenseDate}T00:00:00Z`).getTime()) || new Date(`${expenseDate}T00:00:00Z`).toISOString().slice(0, 10) !== expenseDate || !categories.includes(category) || !description || description.length > 240 || vendor.length > 180 || !Number.isFinite(amount) || amount <= 0 || amount > 999999999999 || Math.round(amount * 100) !== amount * 100 || !/^[A-Z]{3}$/.test(currencyCode) || !paymentStatus || (paymentStatus === "paid" && !["cash","bank_transfer","card","cheque","other"].includes(paymentMethod)) || (paymentStatus === "pending" && paymentMethod) || reference.length > 100 || notes.length > 4000) return c.json({ error: "Check the expense date, category, description, amount, currency, and payment status." }, 400);
+  try {
+    const [expense] = await access.db.transaction(async (tx) => {
+      const [row] = await tx.insert(expenses).values({ expenseDate, category, description, vendor: vendor || null, amount: amount.toFixed(2), currencyCode, paymentStatus, paymentMethod: paymentStatus === "paid" ? paymentMethod : null, reference: reference || null, notes: notes || null, recordedBy: access.principal!.userId, paidAt: paymentStatus === "paid" ? new Date() : null }).returning();
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "finance.expense.recorded", entityType: "expense", entityId: row.id, afterData: { expenseDate, category, description, vendor: vendor || null, amount: row.amount, currencyCode, paymentStatus, paymentMethod: row.paymentMethod, reference: reference || null } });
+      return [row];
+    });
+    return c.json({ expense, message: "Expense recorded." }, 201);
+  } catch (error) { console.error("Expense record failed", error); return c.json({ error: "The expense could not be recorded. Please review the details and try again." }, 503); }
+});
+
+app.post("/admin/finance/expenses/:id/pay", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to settle an expense." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to settle expenses." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const method = typeof body?.paymentMethod === "string" ? body.paymentMethod : "";
+  if (!isUuid(c.req.param("id")) || !["cash","bank_transfer","card","cheque","other"].includes(method)) return c.json({ error: "Choose a valid expense and payment method." }, 400);
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [expense] = await tx.select().from(expenses).where(eq(expenses.id, c.req.param("id"))).for("update").limit(1);
+      if (!expense) return { error: "Expense record not found.", status: 404 as const };
+      if (expense.paymentStatus === "paid") return { error: "This expense has already been marked paid.", status: 409 as const };
+      const paidAt = new Date();
+      const [updated] = await tx.update(expenses).set({ paymentStatus: "paid", paymentMethod: method, paidAt }).where(eq(expenses.id, expense.id)).returning();
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "finance.expense.paid", entityType: "expense", entityId: expense.id, beforeData: { paymentStatus: expense.paymentStatus }, afterData: { paymentStatus: "paid", paymentMethod: method, amount: expense.amount, currencyCode: expense.currencyCode } });
+      return { expense: updated };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ expense: result.expense, message: "Expense marked as paid." });
+  } catch (error) { console.error("Expense payment record failed", error); return c.json({ error: "The expense payment could not be recorded." }, 503); }
+});
+
 app.get("/admin/finance/analytics", async (c) => {
   noStore(c);
   const access = await staffAccess(c, "payments.read");
@@ -2129,10 +2712,18 @@ app.get("/admin/finance/analytics", async (c) => {
       currencyCode: payments.currencyCode, total: sql<string>`coalesce(sum(${payments.amount}), 0)::text`,
       count: sql<number>`count(*)::int`,
     }).from(payments).where(and(inArray(payments.status, ["successful", "partially_refunded", "refunded"]), gte(payments.receivedAt, startOfPeriod), lt(payments.receivedAt, endExclusive))).groupBy(payments.currencyCode);
+    const serviceSalesInRange = await access.db.select({
+      currencyCode: serviceSales.currencyCode, total: sql<string>`coalesce(sum(${serviceSales.totalAmount}), 0)::text`, count: sql<number>`count(*)::int`,
+    }).from(serviceSales).where(and(eq(serviceSales.paymentStatus, "paid"), gte(serviceSales.paidAt, startOfPeriod), lt(serviceSales.paidAt, endExclusive))).groupBy(serviceSales.currencyCode);
     const refundsInRange = await access.db.select({
       currencyCode: refunds.currencyCode, total: sql<string>`coalesce(sum(${refunds.amount}), 0)::text`,
       count: sql<number>`count(*)::int`,
     }).from(refunds).where(and(eq(refunds.status, "succeeded"), gte(refunds.completedAt, startOfPeriod), lt(refunds.completedAt, endExclusive))).groupBy(refunds.currencyCode);
+    const expensesInRange = await access.db.select({
+      currencyCode: expenses.currencyCode, total: sql<string>`coalesce(sum(${expenses.amount}), 0)::text`,
+      paid: sql<string>`coalesce(sum(${expenses.amount}) FILTER (WHERE ${expenses.paymentStatus} = 'paid'), 0)::text`,
+      pending: sql<string>`coalesce(sum(${expenses.amount}) FILTER (WHERE ${expenses.paymentStatus} = 'pending'), 0)::text`,
+    }).from(expenses).where(and(gte(expenses.expenseDate, startOfPeriod.toISOString().slice(0, 10)), lt(expenses.expenseDate, endExclusive.toISOString().slice(0, 10)))).groupBy(expenses.currencyCode);
     const bucketUnit = sql.raw(period === "daily" ? "'day'" : period === "weekly" ? "'week'" : period === "monthly" ? "'month'" : "'year'");
     const bucketFormat = sql.raw(period === "yearly" ? "'YYYY'" : "'YYYY-MM-DD'");
     const bucket = sql`date_trunc(${bucketUnit}, ${payments.receivedAt})`;
@@ -2140,30 +2731,52 @@ app.get("/admin/finance/analytics", async (c) => {
       bucket: sql<string>`to_char(${bucket}, ${bucketFormat})`, currencyCode: payments.currencyCode,
       total: sql<string>`coalesce(sum(${payments.amount}), 0)::text`, count: sql<number>`count(*)::int`,
     }).from(payments).where(and(inArray(payments.status, ["successful", "partially_refunded", "refunded"]), gte(payments.receivedAt, startOfPeriod), lt(payments.receivedAt, endExclusive))).groupBy(bucket, payments.currencyCode).orderBy(bucket);
+    const serviceBucket = sql`date_trunc(${bucketUnit}, ${serviceSales.paidAt})`;
+    const serviceSalesTrend = await access.db.select({
+      bucket: sql<string>`to_char(${serviceBucket}, ${bucketFormat})`, currencyCode: serviceSales.currencyCode,
+      total: sql<string>`coalesce(sum(${serviceSales.totalAmount}), 0)::text`, count: sql<number>`count(*)::int`,
+    }).from(serviceSales).where(and(eq(serviceSales.paymentStatus, "paid"), gte(serviceSales.paidAt, startOfPeriod), lt(serviceSales.paidAt, endExclusive))).groupBy(serviceBucket, serviceSales.currencyCode).orderBy(serviceBucket);
     const refundBucket = sql`date_trunc(${bucketUnit}, ${refunds.completedAt})`;
     const refundTrend = await access.db.select({
       bucket: sql<string>`to_char(${refundBucket}, ${bucketFormat})`, currencyCode: refunds.currencyCode,
       total: sql<string>`coalesce(sum(${refunds.amount}), 0)::text`, count: sql<number>`count(*)::int`,
     }).from(refunds).where(and(eq(refunds.status, "succeeded"), gte(refunds.completedAt, startOfPeriod), lt(refunds.completedAt, endExclusive))).groupBy(refundBucket, refunds.currencyCode).orderBy(refundBucket);
+    const expenseBucket = sql`date_trunc(${bucketUnit}, ${expenses.expenseDate})`;
+    const expenseTrend = await access.db.select({
+      bucket: sql<string>`to_char(${expenseBucket}, ${bucketFormat})`, currencyCode: expenses.currencyCode,
+      total: sql<string>`coalesce(sum(${expenses.amount}), 0)::text`, count: sql<number>`count(*)::int`,
+    }).from(expenses).where(and(gte(expenses.expenseDate, startOfPeriod.toISOString().slice(0, 10)), lt(expenses.expenseDate, endExclusive.toISOString().slice(0, 10)))).groupBy(expenseBucket, expenses.currencyCode).orderBy(expenseBucket);
     const [openRefunds] = await access.db.select({ count: sql<number>`count(*)::int` }).from(refunds).where(eq(refunds.status, "pending"));
     const [failedPayments] = await access.db.select({ count: sql<number>`count(*)::int` }).from(payments).where(and(eq(payments.status, "failed"), gte(payments.createdAt, startOfPeriod), lt(payments.createdAt, endExclusive)));
-    const currencies = [...new Set([...paymentsInRange, ...refundsInRange].map((row) => row.currencyCode.trim()))];
+    const currencies = [...new Set([...paymentsInRange, ...serviceSalesInRange, ...refundsInRange, ...expensesInRange].map((row) => row.currencyCode.trim()))];
     const summary = currencies.map((currencyCode) => {
-      const gross = Number(paymentsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.total ?? 0);
-      const paymentCount = Number(paymentsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.count ?? 0);
+      const gross = Number(paymentsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.total ?? 0) + Number(serviceSalesInRange.find((row) => row.currencyCode.trim() === currencyCode)?.total ?? 0);
+      const paymentCount = Number(paymentsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.count ?? 0) + Number(serviceSalesInRange.find((row) => row.currencyCode.trim() === currencyCode)?.count ?? 0);
       const refunded = Number(refundsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.total ?? 0);
       const refundsCount = Number(refundsInRange.find((row) => row.currencyCode.trim() === currencyCode)?.count ?? 0);
-      return { currencyCode, grossRevenue: gross.toFixed(2), refunds: refunded.toFixed(2), netRevenue: (gross - refunded).toFixed(2), successfulPayments: paymentCount, completedRefunds: refundsCount, averagePayment: paymentCount ? (gross / paymentCount).toFixed(2) : "0.00" };
+      const expense = expensesInRange.find((row) => row.currencyCode.trim() === currencyCode);
+      const totalExpenses = Number(expense?.total ?? 0);
+      return { currencyCode, grossRevenue: gross.toFixed(2), refunds: refunded.toFixed(2), netRevenue: (gross - refunded).toFixed(2), expenses: totalExpenses.toFixed(2), paidExpenses: Number(expense?.paid ?? 0).toFixed(2), pendingExpenses: Number(expense?.pending ?? 0).toFixed(2), netAfterExpenses: (gross - refunded - totalExpenses).toFixed(2), successfulPayments: paymentCount, completedRefunds: refundsCount, averagePayment: paymentCount ? (gross / paymentCount).toFixed(2) : "0.00" };
     });
-    const trendMap = new Map<string, { bucket: string; currencyCode: string; gross: number; refunds: number; payments: number; refundCount: number }>();
+    const trendMap = new Map<string, { bucket: string; currencyCode: string; gross: number; refunds: number; expenses: number; payments: number; refundCount: number; expenseCount: number }>();
     for (const row of paymentTrend) {
       const currencyCode = row.currencyCode.trim(); const key = `${row.bucket}:${currencyCode}`;
-      trendMap.set(key, { bucket: row.bucket, currencyCode, gross: Number(row.total), refunds: 0, payments: Number(row.count), refundCount: 0 });
+      trendMap.set(key, { bucket: row.bucket, currencyCode, gross: Number(row.total), refunds: 0, expenses: 0, payments: Number(row.count), refundCount: 0, expenseCount: 0 });
+    }
+    for (const row of serviceSalesTrend) {
+      const currencyCode = row.currencyCode.trim(); const key = `${row.bucket}:${currencyCode}`;
+      const point = trendMap.get(key) ?? { bucket: row.bucket, currencyCode, gross: 0, refunds: 0, expenses: 0, payments: 0, refundCount: 0, expenseCount: 0 };
+      point.gross += Number(row.total); point.payments += Number(row.count); trendMap.set(key, point);
     }
     for (const row of refundTrend) {
       const currencyCode = row.currencyCode.trim(); const key = `${row.bucket}:${currencyCode}`;
-      const point = trendMap.get(key) ?? { bucket: row.bucket, currencyCode, gross: 0, refunds: 0, payments: 0, refundCount: 0 };
+      const point = trendMap.get(key) ?? { bucket: row.bucket, currencyCode, gross: 0, refunds: 0, expenses: 0, payments: 0, refundCount: 0, expenseCount: 0 };
       point.refunds = Number(row.total); point.refundCount = Number(row.count); trendMap.set(key, point);
+    }
+    for (const row of expenseTrend) {
+      const currencyCode = row.currencyCode.trim(); const key = `${row.bucket}:${currencyCode}`;
+      const point = trendMap.get(key) ?? { bucket: row.bucket, currencyCode, gross: 0, refunds: 0, expenses: 0, payments: 0, refundCount: 0, expenseCount: 0 };
+      point.expenses = Number(row.total); point.expenseCount = Number(row.count); trendMap.set(key, point);
     }
     return c.json({ period, startDate: startOfPeriod.toISOString().slice(0, 10), endDate: selectedEndDate.toISOString().slice(0, 10), summary, trend: [...trendMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket)), pendingRefunds: openRefunds?.count ?? 0, failedPayments: failedPayments?.count ?? 0 });
   } catch (error) {
@@ -2181,9 +2794,17 @@ app.get("/admin/finance/transactions", async (c) => {
   const limit = 50;
   const status = c.req.query("status")?.trim();
   const search = c.req.query("search")?.trim().slice(0, 100);
+  const recordType = c.req.query("recordType")?.trim() ?? "all";
+  const startDate = c.req.query("startDate")?.trim() ?? "";
+  const endDate = c.req.query("endDate")?.trim() ?? "";
+  const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+  if (! ["all","bookings","services","expenses","refunds"].includes(recordType) || (startDate && !validDate(startDate)) || (endDate && !validDate(endDate)) || (startDate && endDate && startDate > endDate)) return c.json({ error: "Choose a valid financial record type and date range." }, 400);
   try {
     const conditions = [
+      ...(recordType === "services" || recordType === "expenses" ? [sql`false`] : recordType === "refunds" ? [eq(paymentTransactions.transactionType, "refund")] : recordType === "bookings" ? [sql`${paymentTransactions.transactionType} <> 'refund'`] : []),
       ...(status && status !== "all" ? [eq(paymentTransactions.status, status)] : []),
+      ...(startDate ? [gte(paymentTransactions.createdAt, new Date(`${startDate}T00:00:00Z`))] : []),
+      ...(endDate ? [lt(paymentTransactions.createdAt, new Date(new Date(`${endDate}T00:00:00Z`).getTime() + 86400000))] : []),
       ...(search ? [or(sql`${paymentTransactions.providerTransactionReference} ILIKE ${`%${search}%`}`, sql`${payments.paymentReference} ILIKE ${`%${search}%`}`, sql`${bookingGroups.bookingReference} ILIKE ${`%${search}%`}`, sql`${bookings.bookingReference} ILIKE ${`%${search}%`}`, sql`${bookings.guestName} ILIKE ${`%${search}%`}`)!] : []),
     ];
     const where = conditions.length ? and(...conditions) : undefined;
@@ -2195,10 +2816,50 @@ app.get("/admin/finance/transactions", async (c) => {
     }).from(paymentTransactions).innerJoin(payments, eq(paymentTransactions.paymentId, payments.id))
       .leftJoin(bookings, eq(payments.bookingId, bookings.id)).leftJoin(bookingGroups, eq(payments.bookingGroupId, bookingGroups.id))
       .leftJoin(refunds, eq(paymentTransactions.refundId, refunds.id)).where(where)
-      .orderBy(sql`${paymentTransactions.createdAt} DESC`).limit(limit).offset((page - 1) * limit);
+      .orderBy(sql`${paymentTransactions.createdAt} DESC`).limit((page - 1) * limit + limit);
     const [total] = await access.db.select({ count: sql<number>`count(*)::int` }).from(paymentTransactions).innerJoin(payments, eq(paymentTransactions.paymentId, payments.id))
       .leftJoin(bookings, eq(payments.bookingId, bookings.id)).leftJoin(bookingGroups, eq(payments.bookingGroupId, bookingGroups.id)).where(where);
-    return c.json({ transactions: rows, page, pageSize: limit, total: total?.count ?? 0 });
+    const serviceConditions = [
+      ...(recordType === "bookings" || recordType === "expenses" || recordType === "refunds" ? [sql`false`] : []),
+      ...(status === "succeeded" ? [eq(serviceSales.paymentStatus, "paid")] : status === "pending" ? [eq(serviceSales.paymentStatus, "unpaid")] : status && status !== "all" ? [sql`false`] : []),
+      ...(startDate ? [gte(serviceSales.createdAt, new Date(`${startDate}T00:00:00Z`))] : []),
+      ...(endDate ? [lt(serviceSales.createdAt, new Date(new Date(`${endDate}T00:00:00Z`).getTime() + 86400000))] : []),
+      ...(search ? [or(sql`${serviceSales.description} ILIKE ${`%${search}%`}`, sql`${serviceSales.department} ILIKE ${`%${search}%`}`, sql`${serviceSales.guestName} ILIKE ${`%${search}%`}`, sql`${serviceSales.roomNumber} ILIKE ${`%${search}%`}`, sql`${bookings.bookingReference} ILIKE ${`%${search}%`}`)!] : []),
+    ];
+    const serviceWhere = serviceConditions.length ? and(...serviceConditions) : undefined;
+    const serviceRows = await access.db.select({ id: serviceSales.id, department: serviceSales.department, description: serviceSales.description,
+      status: serviceSales.paymentStatus, transactionReference: serviceSales.roomNumber, createdAt: serviceSales.createdAt, processedAt: serviceSales.paidAt,
+      amount: serviceSales.totalAmount, currencyCode: serviceSales.currencyCode, paymentReference: serviceSales.id,
+      providerCode: serviceSales.paymentMethod, bookingReference: bookings.bookingReference, guestName: serviceSales.guestName,
+    }).from(serviceSales).leftJoin(guestFolios, eq(serviceSales.folioId, guestFolios.id)).leftJoin(bookings, eq(guestFolios.bookingId, bookings.id))
+      .where(serviceWhere).orderBy(sql`${serviceSales.createdAt} DESC`).limit((page - 1) * limit + limit);
+    const [serviceTotal] = await access.db.select({ count: sql<number>`count(*)::int` }).from(serviceSales)
+      .leftJoin(guestFolios, eq(serviceSales.folioId, guestFolios.id)).leftJoin(bookings, eq(guestFolios.bookingId, bookings.id)).where(serviceWhere);
+    const serviceLedgerRows = serviceRows.map((row) => ({ id: row.id, type: `service · ${row.department} · ${row.description}`, status: row.status === "paid" ? "succeeded" : "pending",
+      transactionReference: row.transactionReference ? `Room ${row.transactionReference}` : null, createdAt: row.createdAt, processedAt: row.processedAt,
+      amount: row.amount, currencyCode: row.currencyCode, paymentReference: `POS-${row.id.slice(0, 12).toUpperCase()}`,
+      providerCode: row.providerCode ? `Service · ${row.providerCode}` : "Service bill · awaiting payment", paymentStatus: row.status === "paid" ? "successful" : "pending",
+      bookingReference: row.bookingReference, guestName: row.guestName, refundReference: null, direction: "inflow" }));
+    const expenseConditions = [
+      ...(recordType === "bookings" || recordType === "services" || recordType === "refunds" ? [sql`false`] : []),
+      ...(status === "succeeded" ? [eq(expenses.paymentStatus, "paid")] : status === "pending" ? [eq(expenses.paymentStatus, "pending")] : status && status !== "all" ? [sql`false`] : []),
+      ...(startDate ? [gte(expenses.expenseDate, startDate)] : []), ...(endDate ? [lte(expenses.expenseDate, endDate)] : []),
+      ...(search ? [or(sql`${expenses.description} ILIKE ${`%${search}%`}`, sql`${expenses.vendor} ILIKE ${`%${search}%`}`, sql`${expenses.reference} ILIKE ${`%${search}%`}`)!] : []),
+    ];
+    const expenseWhere = and(...expenseConditions);
+    const expenseRows = await access.db.select({ id: expenses.id, category: expenses.category, description: expenses.description, status: expenses.paymentStatus,
+      expenseDate: expenses.expenseDate, createdAt: expenses.createdAt, paidAt: expenses.paidAt, amount: expenses.amount, currencyCode: expenses.currencyCode,
+      reference: expenses.reference, vendor: expenses.vendor, paymentMethod: expenses.paymentMethod,
+    }).from(expenses).where(expenseWhere).orderBy(sql`${expenses.expenseDate} DESC`, sql`${expenses.createdAt} DESC`).limit((page - 1) * limit + limit);
+    const [expenseTotal] = await access.db.select({ count: sql<number>`count(*)::int` }).from(expenses).where(expenseWhere);
+    const expenseLedgerRows = expenseRows.map((row) => ({ id: `expense:${row.id}`, type: `expense · ${row.category.replaceAll("_", " ")} · ${row.description}`, status: row.status === "paid" ? "succeeded" : "pending",
+      transactionReference: row.reference, createdAt: new Date(`${row.expenseDate}T12:00:00+01:00`).toISOString(), processedAt: row.paidAt,
+      amount: row.amount, currencyCode: row.currencyCode, paymentReference: `EXP-${row.id.slice(0, 12).toUpperCase()}`,
+      providerCode: row.paymentMethod ? `Expense · ${row.paymentMethod}` : "Expense · payment pending", paymentStatus: row.status,
+      bookingReference: null, guestName: row.vendor, refundReference: null, direction: "outflow" }));
+    const offset = (page - 1) * limit;
+    const transactions = [...rows.map((row) => ({ ...row, direction: row.type === "refund" ? "outflow" as const : "inflow" as const })), ...serviceLedgerRows, ...expenseLedgerRows].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(offset, offset + limit);
+    return c.json({ transactions, page, pageSize: limit, total: (total?.count ?? 0) + (serviceTotal?.count ?? 0) + (expenseTotal?.count ?? 0) });
   } catch (error) {
     console.error("Financial transactions load failed", error);
     return c.json({ error: "Financial transactions are temporarily unavailable." }, 503);
@@ -2214,24 +2875,43 @@ app.get("/admin/finance/audit", async (c) => {
   const limit = 50;
   const search = c.req.query("search")?.trim().slice(0, 100);
   const action = c.req.query("action")?.trim().slice(0, 100);
+  const moduleFilter = c.req.query("module")?.trim() ?? "all";
+  const actorId = c.req.query("actorId")?.trim() ?? "";
+  const startDate = c.req.query("startDate")?.trim() ?? "";
+  const endDate = c.req.query("endDate")?.trim() ?? "";
+  const modules = ["all","bookings","services","staff","expenses","payments","operations"];
+  const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+  if (!modules.includes(moduleFilter) || (actorId && !isUuid(actorId)) || (startDate && !validDate(startDate)) || (endDate && !validDate(endDate)) || (startDate && endDate && startDate > endDate)) return c.json({ error: "Choose valid activity filters and dates." }, 400);
   try {
-    const where = and(
+    const moduleConditions = moduleFilter === "bookings" ? [or(inArray(auditLogs.entityType, ["booking","booking_group","booking_room","booking_guest","booking_cancellation","guest_folio","folio_invoice"]), sql`${auditLogs.action} ILIKE 'booking.%'`)!]
+      : moduleFilter === "services" ? [or(inArray(auditLogs.entityType, ["service_sale","service_sales","service_order","service_orders","service_catalog_item","service_stock_movement","service_stock"]), sql`${auditLogs.action} ILIKE 'service_%'`)!]
+      : moduleFilter === "staff" ? [or(inArray(auditLogs.entityType, ["staff_account","staff_session","role"]), sql`${auditLogs.action} ILIKE 'staff.account.%'`, sql`${auditLogs.action} ILIKE 'staff.session.%'`, sql`${auditLogs.action} ILIKE 'staff.invitation.%'`, sql`${auditLogs.action} ILIKE 'staff.role.%'`)!]
+      : moduleFilter === "expenses" ? [or(inArray(auditLogs.entityType, ["expense","expenses"]), sql`${auditLogs.action} ILIKE 'finance.expense.%'`)!]
+      : moduleFilter === "payments" ? [or(inArray(auditLogs.entityType, ["payment","refund","payment_gateway"]), sql`${auditLogs.action} ILIKE 'refund.%'`, sql`${auditLogs.action} ILIKE 'payment_%'`)!]
+      : moduleFilter === "operations" ? [inArray(auditLogs.entityType, ["room","room_type","housekeeping_task","maintenance_request","hotel_profile","hotel_media"])] : [];
+    const conditions = [
+      ...moduleConditions,
+      ...(actorId ? [eq(auditLogs.actorUserId, actorId)] : []),
+      ...(startDate ? [gte(auditLogs.createdAt, new Date(`${startDate}T00:00:00Z`))] : []),
+      ...(endDate ? [lt(auditLogs.createdAt, new Date(new Date(`${endDate}T00:00:00Z`).getTime() + 86400000))] : []),
       ...(action ? [sql`${auditLogs.action} ILIKE ${`%${action}%`}`] : []),
       ...(search ? [or(sql`${auditLogs.action} ILIKE ${`%${search}%`}`, sql`${auditLogs.entityType} ILIKE ${`%${search}%`}`, sql`${staff.firstName} ILIKE ${`%${search}%`}`, sql`${staff.lastName} ILIKE ${`%${search}%`}`, sql`${users.email} ILIKE ${`%${search}%`}`)!] : []),
-    );
+    ];
+    const where = conditions.length ? and(...conditions) : undefined;
     const rows = await access.db.select({ id: auditLogs.id, action: auditLogs.action, entityType: auditLogs.entityType, entityId: auditLogs.entityId,
-      beforeData: auditLogs.beforeData, afterData: auditLogs.afterData, requestId: auditLogs.requestId, createdAt: auditLogs.createdAt,
+      beforeData: auditLogs.beforeData, afterData: auditLogs.afterData, requestId: auditLogs.requestId, ipAddress: auditLogs.ipAddress, createdAt: auditLogs.createdAt,
       actorName: sql<string>`NULLIF(concat_ws(' ', ${staff.firstName}, ${staff.lastName}), '')`, actorEmail: users.email,
     }).from(auditLogs).leftJoin(users, eq(auditLogs.actorUserId, users.id)).leftJoin(staff, eq(staff.userId, users.id)).where(where)
       .orderBy(sql`${auditLogs.createdAt} DESC`).limit(limit).offset((page - 1) * limit);
     const [total] = await access.db.select({ count: sql<number>`count(*)::int` }).from(auditLogs).leftJoin(users, eq(auditLogs.actorUserId, users.id)).leftJoin(staff, eq(staff.userId, users.id)).where(where);
+    const staffOptions = await access.db.select({ id: users.id, firstName: staff.firstName, lastName: staff.lastName, email: users.email }).from(staff).innerJoin(users, eq(users.id, staff.userId)).orderBy(staff.firstName, staff.lastName).limit(500);
     const redact = (value: unknown): unknown => {
       if (Array.isArray(value)) return value.map(redact);
       if (!value || typeof value !== "object") return value;
       return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) =>
         [key, /password|secret|credential|ciphertext|nonce|account(number)?|token|authorization|api.?key/i.test(key) ? "[REDACTED]" : redact(item)]));
     };
-    return c.json({ activities: rows.map((row) => ({ ...row, beforeData: redact(row.beforeData), afterData: redact(row.afterData) })), page, pageSize: limit, total: total?.count ?? 0 });
+    return c.json({ activities: rows.map((row) => ({ ...row, beforeData: redact(row.beforeData), afterData: redact(row.afterData) })), staff: staffOptions, page, pageSize: limit, total: total?.count ?? 0 });
   } catch (error) {
     console.error("Activity audit load failed", error);
     return c.json({ error: "Activity audit records are temporarily unavailable." }, 503);
@@ -2474,3 +3154,6 @@ export default {
     return app.fetch(request, env, executionContext);
   },
 };
+
+
+

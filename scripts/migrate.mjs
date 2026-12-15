@@ -24,6 +24,7 @@ try {
   const applied = await sql`SELECT name, sha256, applied_at FROM public.app_migrations ORDER BY name`;
   const statusOnly = process.argv.includes("--status");
   const verifyOnly = process.argv.includes("--verify");
+  const onlyArg = process.argv.find((arg) => arg.startsWith("--only="));
   if (statusOnly) {
     for (const row of applied) console.log(`${row.name} applied ${new Date(row.applied_at).toISOString()}`);
     if (applied.length === 0) console.log("No application migrations applied.");
@@ -35,7 +36,8 @@ try {
       "booking_groups", "bookings", "booking_guests", "booking_rooms", "booking_financials", "booking_price_lines", "booking_cancellations",
       "users", "auth_sessions", "password_reset_tokens", "staff", "roles", "permissions", "role_permissions",
       "user_roles", "super_administrator", "payment_gateway_configs", "payments", "refunds", "payment_transactions",
-      "payment_webhook_events", "housekeeping_tasks", "maintenance_requests", "room_status_history", "booking_status_history", "audit_logs",
+      "payment_webhook_events", "guest_folios", "folio_entries", "folio_payments", "folio_refunds", "folio_invoices",
+      "housekeeping_tasks", "maintenance_requests", "room_status_history", "booking_status_history", "service_catalog", "service_orders", "service_sales", "expenses", "service_stock_movements", "audit_logs",
     ];
     const actualTables = await sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`;
     const tableNames = new Set(actualTables.map((row) => row.table_name));
@@ -47,13 +49,38 @@ try {
     const appliedNames = new Set(applied.map((row) => row.name));
     const freshBaseline = appliedNames.has("baseline_single_hotel.sql");
     const requiredMigrations = freshBaseline
-      ? ["baseline_single_hotel.sql", "0006_multi_room_checkout.sql", "0007_release_expired_checkout_holds.sql", "0008_payment_gateway_contract_code.sql", "0009_encrypted_gateway_api_keys.sql", "0010_gateway_provider_credential_constraints.sql", "0011_fix_booking_group_status_sync.sql"]
-      : ["0000_initial.sql", "0001_booking_checkout.sql", "0002_hotel_booking_domain.sql", "0003_single_hotel_management.sql", "0004_integrity_hardening.sql", "0006_multi_room_checkout.sql", "0007_release_expired_checkout_holds.sql", "0008_payment_gateway_contract_code.sql", "0009_encrypted_gateway_api_keys.sql", "0010_gateway_provider_credential_constraints.sql", "0011_fix_booking_group_status_sync.sql"];
+      ? ["baseline_single_hotel.sql", "0006_multi_room_checkout.sql", "0007_release_expired_checkout_holds.sql", "0008_payment_gateway_contract_code.sql", "0009_encrypted_gateway_api_keys.sql", "0010_gateway_provider_credential_constraints.sql", "0011_fix_booking_group_status_sync.sql", "0012_guest_folios.sql", "0013_service_sales.sql", "0014_service_catalog_stock.sql", "0015_service_order_adjustments.sql", "0016_expenses.sql"]
+      : ["0000_initial.sql", "0001_booking_checkout.sql", "0002_hotel_booking_domain.sql", "0003_single_hotel_management.sql", "0004_integrity_hardening.sql", "0006_multi_room_checkout.sql", "0007_release_expired_checkout_holds.sql", "0008_payment_gateway_contract_code.sql", "0009_encrypted_gateway_api_keys.sql", "0010_gateway_provider_credential_constraints.sql", "0011_fix_booking_group_status_sync.sql", "0012_guest_folios.sql", "0013_service_sales.sql", "0014_service_catalog_stock.sql", "0015_service_order_adjustments.sql", "0016_expenses.sql"];
     const missingMigrations = requiredMigrations.filter((name) => !appliedNames.has(name));
     if (missingTables.length || legacyColumns.length || legacyTables.length || singleProfile[0].count !== 1 || exclusions.length !== 2 || missingMigrations.length) {
       throw new Error(JSON.stringify({ missingTables, legacyColumns, legacyTables, hotelProfileRows: singleProfile[0].count, allocationExclusionConstraints: exclusions.map((row) => row.conname), missingMigrations }));
     }
     console.log(`Verified ${expectedTables.length} hotel tables, one hotel profile, no active multi-hotel columns/tables, both exclusion constraints, and ${applied.length} migration records${freshBaseline ? " (single-hotel baseline)" : " (legacy upgrade path)"}.`);
+  } else if (onlyArg) {
+    const name = onlyArg.slice("--only=".length);
+    if (!/^\d{4}_[a-z0-9_]+\.sql$/.test(name)) throw new Error("--only requires an exact numbered migration filename, for example --only=0012_guest_folios.sql.");
+    const known = new Map(applied.map((row) => [row.name, row.sha256.trim()]));
+    const contents = await readFile(resolve(migrationsDir, name), "utf8").catch(() => null);
+    if (contents === null) throw new Error("Migration file " + name + " does not exist.");
+    const checksum = createHash("sha256").update(contents).digest("hex");
+    if (known.has(name)) {
+      if (known.get(name) !== checksum) throw new Error("Applied migration " + name + " has changed; restore it and add a new forward migration.");
+      console.log(name + " already applied");
+    } else {
+      const numberedApplied = applied.map((row) => Number(row.name.slice(0, 4))).filter(Number.isFinite);
+      const latest = Math.max(0, ...numberedApplied);
+      if (Number(name.slice(0, 4)) !== latest + 1) throw new Error("Targeted migration must be the next numbered migration after " + String(latest).padStart(4, "0") + ".");
+      const requiredTables = ["bookings", "booking_financials", "booking_price_lines", "payments", "refunds", "permissions", "roles", "role_permissions"];
+      const existing = await sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`;
+      const available = new Set(existing.map((row) => row.table_name));
+      const missing = requiredTables.filter((table) => !available.has(table));
+      if (missing.length) throw new Error("Cannot apply " + name + "; required existing tables are missing: " + missing.join(", ") + ".");
+      await sql.begin(async (transaction) => {
+        await transaction.unsafe(contents);
+        await transaction`INSERT INTO public.app_migrations (name, sha256) VALUES (${name}, ${checksum})`;
+      });
+      console.log(name + " applied as a targeted forward migration; prior migration files and records were left unchanged.");
+    }
   } else {
     let known = new Map(applied.map((row) => [row.name, row.sha256.trim()]));
     let names = (await readdir(migrationsDir)).filter((name) => /^\d{4}_.+\.sql$/.test(name)).sort();

@@ -435,6 +435,129 @@ export const payments = pgTable("payments", {
   updatedAt: updatedAt(),
 }, (table) => [index("payments_booking_status_created_idx").on(table.bookingId, table.status, table.createdAt), index("payments_group_status_idx").on(table.bookingGroupId, table.status, table.createdAt)]);
 
+export const guestFolios = pgTable("guest_folios", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  bookingId: uuid("booking_id").notNull().unique().references(() => bookings.id, { onDelete: "restrict" }),
+  folioNumber: varchar("folio_number", { length: 40 }).notNull().unique(),
+  status: varchar("status", { length: 16 }).notNull().default("open"),
+  currencyCode: char("currency_code", { length: 3 }).notNull(),
+  openedBy: uuid("opened_by").references(() => users.id, { onDelete: "set null" }),
+  openedAt: timestamp("opened_at", { withTimezone: true }).notNull().defaultNow(),
+  closedBy: uuid("closed_by").references(() => users.id, { onDelete: "set null" }),
+  closedAt: timestamp("closed_at", { withTimezone: true }),
+  createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [index("guest_folios_status_opened_idx").on(table.status, table.openedAt)]);
+
+export const serviceCatalog = pgTable("service_catalog", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  department: varchar("department", { length: 24 }).notNull(),
+  name: varchar("name", { length: 140 }).notNull(),
+  sku: varchar("sku", { length: 40 }).unique(),
+  description: varchar("description", { length: 500 }).notNull().default(""),
+  unitPrice: numeric("unit_price", { precision: 14, scale: 2 }).notNull(),
+  currencyCode: char("currency_code", { length: 3 }).notNull().default("NGN"),
+  stockTracked: boolean("stock_tracked").notNull().default(true),
+  stockOnHand: numeric("stock_on_hand", { precision: 12, scale: 3 }).notNull().default("0"),
+  reorderLevel: numeric("reorder_level", { precision: 12, scale: 3 }).notNull().default("0"),
+  isActive: boolean("is_active").notNull().default(true),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [index("service_catalog_department_active_idx").on(table.department, table.isActive), check("service_catalog_stock_nonnegative", sql`${table.stockOnHand} >= 0 AND ${table.reorderLevel} >= 0`), check("service_catalog_price_positive", sql`${table.unitPrice} > 0`)]);
+
+export const serviceOrders = pgTable("service_orders", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  subtotalAmount: numeric("subtotal_amount", { precision: 14, scale: 2 }).notNull(),
+  discountAmount: numeric("discount_amount", { precision: 14, scale: 2 }).notNull().default("0"),
+  adjustmentAmount: numeric("adjustment_amount", { precision: 14, scale: 2 }).notNull().default("0"),
+  totalAmount: numeric("total_amount", { precision: 14, scale: 2 }).notNull(),
+  currencyCode: char("currency_code", { length: 3 }).notNull().default("NGN"),
+  recordedBy: uuid("recorded_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+}, (table) => [check("service_orders_amounts_consistent", sql`${table.subtotalAmount} >= 0 AND ${table.discountAmount} >= 0 AND ${table.adjustmentAmount} >= 0 AND ${table.totalAmount} >= 0 AND ${table.discountAmount} <= ${table.subtotalAmount} AND ${table.totalAmount} = ${table.subtotalAmount} - ${table.discountAmount} + ${table.adjustmentAmount}`)]);
+
+export const expenses = pgTable("expenses", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  expenseDate: date("expense_date").notNull().defaultNow(),
+  category: varchar("category", { length: 40 }).notNull(),
+  description: varchar("description", { length: 240 }).notNull(),
+  vendor: varchar("vendor", { length: 180 }),
+  amount: numeric("amount", { precision: 14, scale: 2 }).notNull(),
+  currencyCode: char("currency_code", { length: 3 }).notNull().default("NGN"),
+  paymentStatus: varchar("payment_status", { length: 16 }).notNull().default("paid"),
+  paymentMethod: varchar("payment_method", { length: 24 }),
+  reference: varchar("reference", { length: 100 }),
+  notes: text("notes"),
+  recordedBy: uuid("recorded_by").references(() => users.id, { onDelete: "set null" }),
+  paidAt: timestamp("paid_at", { withTimezone: true }),
+  createdAt: createdAt(),
+}, (table) => [index("expenses_date_category_idx").on(table.expenseDate, table.category), index("expenses_status_date_idx").on(table.paymentStatus, table.expenseDate), check("expenses_amount_positive", sql`${table.amount} > 0`), check("expenses_payment_state", sql`(${table.paymentStatus} = 'paid' AND ${table.paymentMethod} IS NOT NULL AND ${table.paidAt} IS NOT NULL) OR (${table.paymentStatus} = 'pending' AND ${table.paymentMethod} IS NULL AND ${table.paidAt} IS NULL)`) ]);
+
+export const serviceSales = pgTable("service_sales", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  serviceOrderId: uuid("service_order_id").references(() => serviceOrders.id, { onDelete: "restrict" }),
+  department: varchar("department", { length: 24 }).notNull(),
+  catalogItemId: uuid("catalog_item_id").references(() => serviceCatalog.id, { onDelete: "restrict" }),
+  folioId: uuid("folio_id").references(() => guestFolios.id, { onDelete: "restrict" }),
+  guestName: varchar("guest_name", { length: 180 }).notNull(),
+  roomNumber: varchar("room_number", { length: 24 }),
+  description: varchar("description", { length: 240 }).notNull(),
+  quantity: numeric("quantity", { precision: 12, scale: 3 }).notNull().default("1"),
+  unitAmount: numeric("unit_amount", { precision: 14, scale: 2 }).notNull(),
+  discountAmount: numeric("discount_amount", { precision: 14, scale: 2 }).notNull().default("0"),
+  adjustmentAmount: numeric("adjustment_amount", { precision: 14, scale: 2 }).notNull().default("0"),
+  totalAmount: numeric("total_amount", { precision: 14, scale: 2 }).notNull(),
+  currencyCode: char("currency_code", { length: 3 }).notNull().default("NGN"),
+  paymentStatus: varchar("payment_status", { length: 16 }).notNull().default("unpaid"),
+  paymentMethod: varchar("payment_method", { length: 24 }),
+  recordedBy: uuid("recorded_by").references(() => users.id, { onDelete: "set null" }),
+  paidAt: timestamp("paid_at", { withTimezone: true }),
+  createdAt: createdAt(),
+}, (table) => [index("service_sales_department_date_idx").on(table.department, table.createdAt), index("service_sales_folio_status_idx").on(table.folioId, table.paymentStatus), index("service_sales_order_idx").on(table.serviceOrderId), check("service_sales_amount_positive", sql`${table.quantity} > 0 AND ${table.unitAmount} > 0 AND ${table.discountAmount} >= 0 AND ${table.adjustmentAmount} >= 0 AND ${table.totalAmount} >= 0 AND ${table.totalAmount} = round(${table.quantity} * ${table.unitAmount}, 2) - ${table.discountAmount} + ${table.adjustmentAmount}`), check("service_sales_payment_state", sql`(${table.paymentStatus} = 'paid' AND ${table.paymentMethod} IS NOT NULL AND ${table.paidAt} IS NOT NULL) OR (${table.paymentStatus} = 'unpaid' AND ${table.paymentMethod} IS NULL AND ${table.paidAt} IS NULL)`) ]);
+
+export const serviceStockMovements = pgTable("service_stock_movements", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  catalogItemId: uuid("catalog_item_id").notNull().references(() => serviceCatalog.id, { onDelete: "restrict" }),
+  saleId: uuid("sale_id").references(() => serviceSales.id, { onDelete: "restrict" }),
+  movementType: varchar("movement_type", { length: 16 }).notNull(),
+  quantityDelta: numeric("quantity_delta", { precision: 12, scale: 3 }).notNull(),
+  note: varchar("note", { length: 240 }),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+}, (table) => [index("service_stock_item_time_idx").on(table.catalogItemId, table.createdAt), check("service_stock_movement_nonzero", sql`${table.quantityDelta} <> 0`)]);
+
+export const folioEntries = pgTable("folio_entries", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  folioId: uuid("folio_id").notNull().references(() => guestFolios.id, { onDelete: "restrict" }),
+  sourcePriceLineId: uuid("source_price_line_id").unique().references(() => bookingPriceLines.id, { onDelete: "restrict" }),
+  entryType: varchar("entry_type", { length: 24 }).notNull(),
+  category: varchar("category", { length: 24 }).notNull(),
+  description: varchar("description", { length: 240 }).notNull(),
+  serviceDate: date("service_date").notNull().defaultNow(),
+  quantity: numeric("quantity", { precision: 12, scale: 3 }).notNull().default("1"),
+  unitAmount: numeric("unit_amount", { precision: 14, scale: 2 }).notNull(),
+  amount: numeric("amount", { precision: 14, scale: 2 }).notNull(),
+  currencyCode: char("currency_code", { length: 3 }).notNull(),
+  reason: text("reason"),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+}, (table) => [index("folio_entries_folio_date_idx").on(table.folioId, table.serviceDate, table.createdAt), check("folio_entries_quantity_positive", sql`${table.quantity} > 0`), check("folio_entries_unit_amount_nonnegative", sql`${table.unitAmount} >= 0`), check("folio_entries_amount_nonzero", sql`${table.amount} <> 0`)]);
+
+export const folioPayments = pgTable("folio_payments", {
+  id: uuid("id").defaultRandom().primaryKey(), folioId: uuid("folio_id").notNull().references(() => guestFolios.id, { onDelete: "restrict" }),
+  paymentId: uuid("payment_id").notNull().references(() => payments.id, { onDelete: "restrict" }),
+  amount: numeric("amount", { precision: 14, scale: 2 }).notNull(), currencyCode: char("currency_code", { length: 3 }).notNull(),
+  allocatedBy: uuid("allocated_by").references(() => users.id, { onDelete: "set null" }), createdAt: createdAt(),
+}, (table) => [uniqueIndex("folio_payments_folio_payment_unique").on(table.folioId, table.paymentId), index("folio_payments_payment_idx").on(table.paymentId), check("folio_payments_amount_positive", sql`${table.amount} > 0`)]);
+
+export const folioInvoices = pgTable("folio_invoices", {
+  id: uuid("id").defaultRandom().primaryKey(), folioId: uuid("folio_id").notNull().unique().references(() => guestFolios.id, { onDelete: "restrict" }),
+  invoiceNumber: varchar("invoice_number", { length: 40 }).notNull().unique(), currencyCode: char("currency_code", { length: 3 }).notNull(),
+  chargesTotal: numeric("charges_total", { precision: 14, scale: 2 }).notNull(), creditsTotal: numeric("credits_total", { precision: 14, scale: 2 }).notNull(),
+  totalAmount: numeric("total_amount", { precision: 14, scale: 2 }).notNull(), amountPaid: numeric("amount_paid", { precision: 14, scale: 2 }).notNull(),
+  refundsTotal: numeric("refunds_total", { precision: 14, scale: 2 }).notNull(), balanceDue: numeric("balance_due", { precision: 14, scale: 2 }).notNull(),
+  snapshot: jsonb("snapshot").$type<Record<string, unknown>>().notNull(), issuedBy: uuid("issued_by").references(() => users.id, { onDelete: "set null" }), issuedAt: timestamp("issued_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [check("folio_invoice_amounts_nonnegative", sql`${table.chargesTotal} >= 0 AND ${table.creditsTotal} >= 0 AND ${table.amountPaid} >= 0 AND ${table.refundsTotal} >= 0`)]);
+
 export const refunds = pgTable("refunds", {
   id: uuid("id").defaultRandom().primaryKey(),
   paymentId: uuid("payment_id").notNull().references(() => payments.id, { onDelete: "restrict" }),
@@ -452,6 +575,13 @@ export const refunds = pgTable("refunds", {
   uniqueIndex("refund_provider_reference_unique").on(table.providerReference),
   check("refund_amount_positive", sql`${table.amount} > 0`),
 ]);
+
+export const folioRefunds = pgTable("folio_refunds", {
+  id: uuid("id").defaultRandom().primaryKey(), folioId: uuid("folio_id").notNull().references(() => guestFolios.id, { onDelete: "restrict" }),
+  refundId: uuid("refund_id").notNull().references(() => refunds.id, { onDelete: "restrict" }),
+  amount: numeric("amount", { precision: 14, scale: 2 }).notNull(), currencyCode: char("currency_code", { length: 3 }).notNull(),
+  allocatedBy: uuid("allocated_by").references(() => users.id, { onDelete: "set null" }), createdAt: createdAt(),
+}, (table) => [uniqueIndex("folio_refunds_folio_refund_unique").on(table.folioId, table.refundId), index("folio_refunds_refund_idx").on(table.refundId), check("folio_refunds_amount_positive", sql`${table.amount} > 0`)]);
 
 export const paymentTransactions = pgTable("payment_transactions", {
   id: uuid("id").defaultRandom().primaryKey(),

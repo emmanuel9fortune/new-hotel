@@ -39,6 +39,7 @@ const guestTours:Record<string,PageTour[]> = {
 };
 
 const staffTours:Record<string,PageTour[]> = {
+  invite:[{id:"activate-staff-account",title:"Activate your staff account",summary:"Set a secure password and finish accepting your invitation.",steps:[step('[data-tour="invite-password"]',"Create your password","Choose a password with at least 12 characters."),step('[data-tour="invite-confirm"]',"Confirm your password","Enter the same password again."),step('[data-tour="invite-submit"]',"Activate your account","Save your password to finish setup.",true),step('[data-tour="invite-signin"]',"Continue to staff sign-in","Your account is ready. Open the staff portal to sign in.")]}],
   overview:[{id:"dashboard",title:"Use your staff dashboard",summary:"Open authorized work areas and find your account tools.",steps:[step('[data-tour="admin-menu"]',"Open your navigation","Open pages your role can access.",true),step('[data-tour="admin-modules"]',"Choose an available work area","Tap a card to open that work area.")]}],
   bookings:[
     {id:"find-reservation",title:"Find and review a reservation",summary:"Find a booking and open its details.",permission:"bookings.read",steps:[step('[data-tour="reservation-filters"]',"Search or filter stays","Search by guest or filter by status and date."),step('[data-tour="reservation-list"]',"Review the reservation","See each guest’s room, dates, payment, and status."),step('[data-tour="reservation-details"]',"Open reservation details","Tap Details to view the full booking.",true)]},
@@ -51,7 +52,12 @@ const staffTours:Record<string,PageTour[]> = {
     {id:"manage-room-types",title:"Manage room types and rates",summary:"Create room types and set prices.",permission:"rooms.manage",steps:[step('[data-tour="inventory-tabs"]',"Open room types","Room types set capacity, photos, size, and price."),step('[data-tour="inventory-add"]',"Create or edit a room type","Enter room details and nightly price."),step('[data-tour="inventory-type-images"]',"Manage the room gallery","Upload or replace room photos."),step('[data-tour="inventory-type-save"]',"Save the room type","Save to use this room type.",true)]},
   ],
   guests:[{id:"guest-records",title:"Find a guest record",summary:"Find guests and view their stay history.",permission:"guests.read",steps:[step('[data-tour="guest-search"]',"Search guest profiles","Search by name, email, or phone."),step('[data-tour="guest-list"]',"Review guest history","Tap a guest to see their contact and stays.")]}],
-  finance:[{id:"finance-report",title:"Review financial analytics",summary:"Choose dates and review payments.",permission:"payments.read",steps:[step('[data-tour="finance-period"]',"Choose the reporting period","Choose a quick period or enter exact dates."),step('[data-tour="finance-kpis"]',"Read the summary figures","Review payments, refunds, and net income."),step('[data-tour="finance-ledger"]',"Review transactions or audit activity","Switch between payment records and staff activity.",true)]}],
+  finance:[{id:"finance-report",title:"Review financial analytics",summary:"Choose dates and review payments.",permission:"payments.read",steps:[step('[data-tour="finance-period"]',"Choose the reporting period","Choose a quick period or enter exact dates."),step('[data-tour="finance-kpis"]',"Read the summary figures","Review payments, refunds, expenses, and net income."),step('[data-tour="finance-ledger"]',"Review transactions or audit activity","Switch between booking and service records or the staff audit.",true),step('[data-tour="finance-audit-export"]',"Download or print the audit","Open Activity Audit, then download a CSV or print the filtered report.")]}],
+  expenses:[{id:"expense-review",title:"Review expense records",summary:"Search and filter hotel costs by category, status, and date.",permission:"payments.read",steps:[step('[data-tour="expense-history"]',"Review past costs","Search and filter expenses by category, status, or date.")]},{id:"expense-records",title:"Record a hotel expense",summary:"Enter a cost and track whether it has been paid.",permission:"payments.manage",steps:[step('[data-tour="expense-form"]',"Record a hotel cost","Enter a cost such as supplies, payroll, utilities, or maintenance."),step('[data-tour="expense-status"]',"Set its payment status","Mark it paid now or leave it pending to follow up.")]}],
+  folios:[{id:"guest-folios",title:"Review guest bills",summary:"Find a guest stay and check charges, payments, and balance due.",permission:"folios.read",steps:[step('[data-tour="folio-register"]',"Find the guest stay","Search by name, booking reference, or folio number."),step('[data-tour="folio-status"]',"Filter the stay list","Switch between open, all, and closed folios."),step('[data-tour="folio-detail"]',"Review the guest bill","Open a stay to see itemized charges, payments, refunds, and invoice details.")]}],
+  serviceSales:[{id:"service-bills-review",title:"Review service bills",summary:"See recent orders, their payment status, and totals.",permission:"service_sales.read",steps:[step('[data-tour="service-register"]',"Review service bills","Check recent orders, payment status, and totals.")]},{id:"service-billing",title:"Record a service bill",summary:"Select a guest, add items, and record payment status.",permission:"service_sales.manage",steps:[step('[data-tour="service-order-form"]',"Start a service order","Choose a department and find the guest or walk-in customer."),step('[data-tour="service-catalog-picker"]',"Add the items ordered","Search the menu or service catalog, then set each quantity."),step('[data-tour="service-order-payment"]',"Settle or track the bill","Choose paid or unpaid and record the payment method when collected."),step('[data-tour="service-register"]',"Review service bills","Check recent orders and record later payments.")]}],
+  serviceCatalog:[{id:"service-stock",title:"Manage services and stock",summary:"Create priced items, edit services, and receive stock.",permission:"service_catalog.read",steps:[step('[data-tour="catalog-department"]',"Choose a department","View the restaurant, bar, spa, laundry, or other service items."),step('[data-tour="catalog-list"]',"Review items and stock","Check per-unit prices, available stock, and item status."),step('[data-tour="catalog-form"]',"Create or edit an item","Enter its name and per-unit price, then choose whether to track stock.")]}],
+  staffActivity:[{id:"staff-sign-in-history",title:"Monitor staff sign-ins",summary:"See active sessions and filter sign-in or sign-out events.",permission:"staff.manage",steps:[step('[data-tour="staff-activity-stats"]',"Check current access","Review active sessions and today’s sign-ins and sign-outs."),step('[data-tour="staff-activity-sessions"]',"Review active sessions","See who is signed in and check their device and address."),step('[data-tour="staff-activity-filters"]',"Find a staff event","Search for a staff member and filter by event or date."),step('[data-tour="staff-activity-history"]',"Review the access history","Check when staff signed in or out, and the device and address used.")]}],
   refunds:[{id:"refund-process",title:"Record a manual refund",summary:"Record a refund sent by the manager.",permission:"payments.read",steps:[step('[data-tour="refund-tabs"]',"Choose a refund list","View eligible payments or recent refunds."),step('[data-tour="refund-list"]',"Select the payment or refund","Check the guest and amount before continuing."),step('[data-tour="refund-action"]',"Start or record the refund","After the manager sends the money, record the refund here.",true)]}],
   operations:[{id:"operations-work",title:"Work with hotel operations",summary:"Open housekeeping or maintenance tasks.",permission:"housekeeping.read|maintenance.read",steps:[step('[data-tour="operations-stats"]',"Review operational priorities","See rooms needing attention and open tasks."),step('[data-tour="operations-tabs"]',"Choose an operations area","Tap Housekeeping or Maintenance."),step('[data-tour="operations-tabs"]',"Choose an operations area","Open Housekeeping or Maintenance. If your role allows changes, use New Task or Report Issue to start work.")]}],
   payments:[{id:"gateway-settings",title:"Configure a payment gateway",summary:"Choose a provider, set its credentials, and control availability.",permission:"gateways.manage",steps:[step('[data-tour="gateway-card"]',"Choose a provider","Choose a payment provider."),step('[data-tour="gateway-credentials"]',"Set the environment and credentials","Enter test or live keys. Saved keys stay hidden."),step('[data-tour="gateway-switch"]',"Enable or disable checkout","Turn this on or off for guests.",true),step('[data-tour="gateway-save"]',"Save credentials","Save your gateway settings.",true)]}],
@@ -68,13 +74,16 @@ function pageKey(path:string,audience:"guest"|"staff") {
     if(value==="/about-us")return "about"; if(value==="/contact")return "contact"; if(value==="/gallery")return "gallery"; return "home";
   }
   if(value==="/admin/inventory")return "inventory"; if(value==="/admin/bookings")return "bookings"; if(value==="/admin/guests")return "guests";
+  if(value.startsWith("/admin/accept-invite"))return "invite";
   if(value==="/admin/finance")return "finance"; if(value==="/admin/refunds")return "refunds"; if(value==="/admin/operations")return "operations";
+  if(value==="/admin/expenses")return "expenses"; if(value==="/admin/folios")return "folios";
+  if(value==="/admin/service-sales")return "serviceSales"; if(value==="/admin/service-catalog")return "serviceCatalog"; if(value==="/admin/staff-activity")return "staffActivity";
   if(value==="/admin/payments")return "payments"; if(value==="/admin/staff")return "staff"; if(value==="/admin/security")return "security";
   if(value==="/admin/settings")return "settings"; return "overview";
 }
 
 export default function GuideCenter({ audience, permissions=noPermissions, isSuperAdministrator=false }: { audience:"guest"|"staff"; permissions?:string[]; isSuperAdministrator?:boolean }) {
-  const path=window.location.pathname; const currentPage=pageKey(path,audience); const [open,setOpen]=useState(false); const [activeTourId,setActiveTourId]=useState<string|null>(null); const [stepIndex,setStepIndex]=useState(0); const [rect,setRect]=useState<DOMRect|null>(null);
+  const path=window.location.pathname; const currentPage=pageKey(path,audience); const [open,setOpen]=useState(false); const [activeTourId,setActiveTourId]=useState<string|null>(null); const [stepIndex,setStepIndex]=useState(0); const [rect,setRect]=useState<DOMRect|null>(null); const [targetReady,setTargetReady]=useState(true);
   const tours=useMemo(()=>{
     const all=(audience==="guest"?guestTours:staffTours)[currentPage]??[];
     return all.filter((tour)=>!tour.permission||isSuperAdministrator||tour.permission.split("|").some((key)=>permissions.includes(key)));
@@ -89,16 +98,33 @@ export default function GuideCenter({ audience, permissions=noPermissions, isSup
   },[storageKey,tours]);
 
   useEffect(()=>{
-    if(!open||!activeTour||!currentStep?.target){setRect(null);return;}
-    let target:Element|null=null; let timer:number|undefined;
-    const update=()=>{const nextTarget=document.querySelector(currentStep.target!);if(target&&target!==nextTarget)target.classList.remove("product-tour-highlight");target=nextTarget;if(target){target.classList.add("product-tour-highlight");setRect(target.getBoundingClientRect());}else setRect(null);};
-    const delayedUpdate=()=>{window.clearTimeout(timer);timer=window.setTimeout(update,120);};
-    update(); timer=window.setTimeout(()=>{target?.scrollIntoView({behavior:"smooth",block:"center",inline:"nearest"});delayedUpdate();},80);
+    if(!open||!activeTour||!currentStep?.target){setRect(null);setTargetReady(true);return;}
+    let target:Element|null=null; let timer:number|undefined; let revealTimer:number|undefined; let didAutoScroll=false; let isAutoScrolling=false;
+    setRect(null);setTargetReady(false);
+    const update=()=>{
+      const nextTarget=document.querySelector(currentStep.target!);
+      if(target&&target!==nextTarget)target.classList.remove("product-tour-highlight");
+      target=nextTarget;
+      if(!target){setRect(null);setTargetReady(true);return;}
+      target.classList.add("product-tour-highlight");
+      const bounds=target.getBoundingClientRect();
+      const outsideViewport=bounds.top<84||bounds.bottom>window.innerHeight-96||bounds.left<8||bounds.right>window.innerWidth-8;
+      if(outsideViewport&&!didAutoScroll){
+        didAutoScroll=true;isAutoScrolling=true;setRect(null);
+        target.scrollIntoView({behavior:"smooth",block:"center",inline:"nearest"});
+        revealTimer=window.setTimeout(()=>{isAutoScrolling=false;setRect(target?.getBoundingClientRect()??null);setTargetReady(true);},550);
+        return;
+      }
+      if(isAutoScrolling)return;
+      setRect(bounds);setTargetReady(true);
+    };
+    const delayedUpdate=()=>{if(isAutoScrolling)return;window.clearTimeout(timer);timer=window.setTimeout(update,100);};
+    update();
     window.addEventListener("scroll",delayedUpdate,true);window.addEventListener("resize",delayedUpdate);
-    const observer=new MutationObserver(delayedUpdate);observer.observe(document.body,{childList:true,subtree:true,attributes:true});
+    const observer=new MutationObserver(delayedUpdate);observer.observe(document.body,{childList:true,subtree:true});
     const originalTarget:Element|null=document.querySelector(currentStep.target!);
-    if(currentStep.advanceOnClick){const onTargetClick=(event:Event)=>{if(originalTarget?.contains(event.target as Node)){window.setTimeout(()=>setStepIndex((index)=>Math.min(index+1,(activeTour?.steps.length??1)-1)),120);}};originalTarget?.addEventListener("click",onTargetClick);return()=>{originalTarget?.removeEventListener("click",onTargetClick);originalTarget?.classList.remove("product-tour-highlight");window.clearTimeout(timer);window.removeEventListener("scroll",delayedUpdate,true);window.removeEventListener("resize",delayedUpdate);observer.disconnect();};}
-    return()=>{originalTarget?.classList.remove("product-tour-highlight");window.clearTimeout(timer);window.removeEventListener("scroll",delayedUpdate,true);window.removeEventListener("resize",delayedUpdate);observer.disconnect();};
+    if(currentStep.advanceOnClick){const onTargetClick=(event:Event)=>{if(originalTarget?.contains(event.target as Node)){window.setTimeout(()=>setStepIndex((index)=>Math.min(index+1,(activeTour?.steps.length??1)-1)),120);}};originalTarget?.addEventListener("click",onTargetClick);return()=>{originalTarget?.removeEventListener("click",onTargetClick);originalTarget?.classList.remove("product-tour-highlight");window.clearTimeout(timer);window.clearTimeout(revealTimer);window.removeEventListener("scroll",delayedUpdate,true);window.removeEventListener("resize",delayedUpdate);observer.disconnect();};}
+    return()=>{originalTarget?.classList.remove("product-tour-highlight");window.clearTimeout(timer);window.clearTimeout(revealTimer);window.removeEventListener("scroll",delayedUpdate,true);window.removeEventListener("resize",delayedUpdate);observer.disconnect();};
   },[open,activeTour,stepIndex,currentStep]);
 
   useEffect(()=>{if(!open)return;const esc=(event:KeyboardEvent)=>{if(event.key==="Escape")stop();};window.addEventListener("keydown",esc);return()=>window.removeEventListener("keydown",esc);},[open]);
@@ -130,7 +156,7 @@ export default function GuideCenter({ audience, permissions=noPermissions, isSup
         {spotlight&&<span className={`product-tour-pointer ${tipBelow?"points-up":"points-down"}`} style={pointerStyle} aria-hidden="true">{tipBelow?"↑":"↓"}</span>}
         <section className="product-tour-card" style={tipStyle as React.CSSProperties} role="dialog" aria-modal="true" aria-labelledby="tour-step-title">
         <div className="product-tour-card-top"><span>{String(stepIndex+1).padStart(2,"0")} / {String(activeTour.steps.length).padStart(2,"0")}</span><button type="button" onClick={stop} aria-label="End page tour">×</button></div>
-        <h2 id="tour-step-title">{currentStep.title}</h2><p>{currentStep.detail}</p>{currentStep.target&&!rect&&<small className="product-tour-target-note">Scroll to this item, then tap Next.</small>}
+        <h2 id="tour-step-title">{currentStep.title}</h2><p>{currentStep.detail}</p>{currentStep.target&&!rect&&<small className="product-tour-target-note">{targetReady?"This item is not available in this view.":"Moving this item into view…"}</small>}
         <div className="product-tour-controls"><button type="button" onClick={previous} disabled={stepIndex===0}>BACK</button><span>{currentStep.advanceOnClick?"Tap the highlighted item or Next":"Tap Next to continue"}</span><button type="button" className="product-tour-next" onClick={next}>{stepIndex===activeTour.steps.length-1?"DONE":"NEXT"}</button></div>
         </section>
       </>:<section className="product-tour-catalog" role="dialog" aria-modal="true" aria-labelledby="tour-catalog-title"><header><div><span>{audience==="guest"?"GUEST PAGE":"STAFF PAGE"}</span><h2 id="tour-catalog-title">Choose a quick guide</h2></div><button type="button" onClick={stop} aria-label="Close page tours">×</button></header><p className="product-tour-catalog-intro">Short tips for this page.</p><div className="product-tour-options">{tours.map((tour,index)=><button key={tour.id} type="button" onClick={()=>startTour(tour.id)}><span>{String(index+1).padStart(2,"0")}</span><div><b>{tour.title}</b><small>{tour.summary}</small></div><i>START →</i></button>)}</div><footer><span>{tours.length?`${tours.length} quick guide${tours.length===1?"":"s"}`:"No guide for this page."}</span><button type="button" onClick={stop}>CLOSE</button></footer></section>}
