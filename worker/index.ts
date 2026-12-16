@@ -3706,9 +3706,10 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/")) {
       if (request.method !== "GET" && request.method !== "HEAD") return new Response("Not found", { status: 404 });
-      const assetUrl = new URL("/", url);
-      assetUrl.search = url.search;
-      return env.ASSETS.fetch(new Request(assetUrl, request)).then((response) => request.method === "HEAD" ? response : addPublicShareMetadata(response, request, env));
+      return env.ASSETS.fetch(request).then((response) => {
+        if (request.method === "HEAD" || !response.headers.get("content-type")?.toLowerCase().includes("text/html")) return response;
+        return addPublicShareMetadata(response, request, env);
+      });
     }
     return app.fetch(request, env, executionContext);
   },
