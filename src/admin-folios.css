@@ -123,6 +123,7 @@
   .folios-detail{position:sticky;top:140px;align-self:start;max-height:calc(100vh - 160px);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;z-index:12}
 }
 .folios-detail-head-actions{display:flex;align-items:flex-start;gap:10px;flex:0 0 auto}
+.folios-print-current{min-height:34px;padding:0 11px;border:1px solid #8c774c;background:#f4efe3;color:#51432b;font:700 8px Arial,sans-serif;letter-spacing:.08em;cursor:pointer}.folios-print-current:hover{background:#e8ddc5}
 .folios-mobile-close{display:none}
 
 /* Mobile: keep the complete register in the page and open the selected stay as a dialog. */

@@ -3,7 +3,7 @@ import { and, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm
 import { getDb } from "./db/client";
 import {
   auditLogs, authSessions, bookingCancellations, bookingFinancials, bookingGuests, bookingPriceLines, bookingStatusHistory, bookings,
-  bookingGroups, bookingRooms, expenses, folioEntries, folioInvoices, folioPayments, folioRefunds, guestFolios, guests, hotelMedia, hotelProfile, housekeepingTasks, maintenanceRequests, passwordResetTokens, paymentGatewayConfigs, paymentTransactions, payments, permissions, ratePlans, refunds, rolePermissions, roomImages, roomRates, roomStatusHistory, roomTypes as roomTypesTable, rooms, roles, serviceCatalog, serviceOrders, serviceSales, serviceStockMovements, siteSettings, staff, superAdministrator, userRoles, users,
+  bookingGroups, bookingRooms, dailyFinanceCloseItems, dailyFinanceCloses, distributionChannelAccounts, distributionConnections, distributionRoomMappings, distributionSyncEvents, expenses, folioEntries, folioInvoices, folioPayments, folioRefunds, guestFolios, guests, hotelMedia, hotelProfile, housekeepingTasks, maintenanceRequests, passwordResetTokens, paymentGatewayConfigs, paymentTransactions, payments, permissions, ratePlans, refunds, rolePermissions, roomImages, roomRates, roomStatusHistory, roomTypes as roomTypesTable, rooms, roles, serviceCatalog, serviceOrders, serviceSales, serviceStockMovements, siteSettings, staff, superAdministrator, userRoles, users,
 } from "./db/schema";
 import { hashOpaqueToken, hashPassword, newOpaqueToken, verifyPasswordOrDummy } from "./auth/crypto";
 import { readSessionCookie, resolveSessionPrincipal, SESSION_DURATION_SECONDS, sessionCookie } from "./auth/session";
@@ -24,6 +24,10 @@ app.use("*", async (c, next) => {
     || (method === "PUT" && /^\/admin\/payment-gateways\/[a-z0-9_-]+$/i.test(pathname))
     || (method === "PATCH" && /^\/admin\/(?:rooms|room-types|housekeeping-tasks|maintenance-requests)\/[0-9a-f-]+$/i.test(pathname))
     || (method === "POST" && /^\/admin\/bookings\/[0-9a-f-]+\/(?:confirm|cancel)$/i.test(pathname))
+    || (method === "PATCH" && /^\/admin\/bookings\/[0-9a-f-]+\/rooms$/i.test(pathname))
+    || (method === "POST" && pathname === "/admin/finance/daily-close")
+    || (method === "POST" && /^\/admin\/finance\/daily-close\/[0-9a-f-]+\/(?:refresh|close)$/i.test(pathname))
+    || (method === "PATCH" && /^\/admin\/finance\/daily-close\/[0-9a-f-]+\/items\/[0-9a-f-]+$/i.test(pathname))
     || (method === "POST" && /^\/admin\/payments\/[0-9a-f-]+\/refunds$/i.test(pathname))
     || (method === "POST" && /^\/admin\/refunds\/[0-9a-f-]+\/manual-outcome$/i.test(pathname))
     || (method === "POST" && /^\/admin\/folios\/[0-9a-f-]+\/(?:entries|payments|close)$/i.test(pathname))
@@ -37,7 +41,7 @@ app.use("*", async (c, next) => {
     if (!principal) return;
     const segments = pathname.split("/").filter(Boolean);
     const rootEntity = segments[1] ?? "admin";
-    const entityType = ({ "site-settings": "hotel_profile", "site-media": "hotel_media", "payment-gateways": "payment_gateway", "room-types": "room_type", "housekeeping-tasks": "housekeeping_task", "maintenance-requests": "maintenance_request", "service-sales": "service_sale", "service-catalog": "service_catalog_item", "service-stock": "service_stock_movement", expenses: "expense", access: "staff_account", payments: "payment", bookings: "booking", rooms: "room", refunds: "refund" } as Record<string, string>)[rootEntity] ?? rootEntity.replaceAll("-", "_");
+    const entityType = ({ "site-settings": "hotel_profile", "site-media": "hotel_media", "payment-gateways": "payment_gateway", "room-types": "room_type", "housekeeping-tasks": "housekeeping_task", "maintenance-requests": "maintenance_request", "service-sales": "service_sale", "service-catalog": "service_catalog_item", "service-stock": "service_stock_movement", expenses: "expense", access: "staff_account", payments: "payment", bookings: "booking", rooms: "room", refunds: "refund", "daily-close": "daily_finance_close" } as Record<string, string>)[rootEntity] ?? rootEntity.replaceAll("-", "_");
     const entityId = segments.find((segment) => /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(segment)) ?? null;
     const requestId = c.req.header("cf-ray")?.slice(0, 100) || crypto.randomUUID();
     const ipAddress = c.req.header("cf-connecting-ip") ?? null;
@@ -991,7 +995,7 @@ app.get("/admin/inventory", async (c) => {
     const hotelToday = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
     const activeStays = await access.db.select({ roomId: bookingRooms.roomId, bookingStatus: bookings.status })
       .from(bookingRooms).innerJoin(bookings, eq(bookingRooms.bookingId, bookings.id)).where(and(
-        or(eq(bookings.status, "checked_in"), and(eq(bookings.status, "confirmed"), gt(bookingRooms.checkOut, hotelToday))),
+        or(eq(bookings.status, "checked_in"), and(eq(bookings.status, "confirmed"), lte(bookingRooms.checkIn, hotelToday), gt(bookingRooms.checkOut, hotelToday))),
         inArray(bookingRooms.allocationStatus, ["confirmed", "checked_in"]),
         inArray(bookings.status, ["confirmed", "checked_in"]),
       ));
@@ -1516,6 +1520,27 @@ app.post("/checkout", async (c) => {
   }
 });
 
+async function loadVerifiedCheckoutReceipt(db: ReturnType<typeof getDb>, bookingGroupId: string, paymentId: string) {
+  const [[group], [payment]] = await Promise.all([
+    db.select({ bookingReference: bookingGroups.bookingReference, guestName: bookingGroups.guestName, email: bookingGroups.email, phone: bookingGroups.phone, roomCount: bookingGroups.roomCount, currencyCode: bookingGroups.currencyCode, roomSubtotal: bookingGroups.roomSubtotal, discountTotal: bookingGroups.discountTotal, taxTotal: bookingGroups.taxTotal, additionalChargesTotal: bookingGroups.additionalChargesTotal, grandTotal: bookingGroups.grandTotal, createdAt: bookingGroups.createdAt, status: bookingGroups.status }).from(bookingGroups).where(eq(bookingGroups.id, bookingGroupId)).limit(1),
+    db.select({ paymentReference: payments.paymentReference, amount: payments.amount, currencyCode: payments.currencyCode, providerCode: payments.providerCode, status: payments.status, receivedAt: payments.receivedAt }).from(payments).where(eq(payments.id, paymentId)).limit(1),
+  ]);
+  if (!group || group.status !== "confirmed" || !payment || payment.status !== "successful") return null;
+  const roomsInStay = await db.select({ bookingId: bookings.id, bookingReference: bookings.bookingReference, guestName: bookings.guestName, email: bookings.email, phone: bookings.phone, roomTypeName: roomTypesTable.name, checkIn: bookings.checkIn, checkOut: bookings.checkOut, adultCount: bookings.adultCount, childCount: bookings.childCount, roomNumber: rooms.roomNumber, currencyCode: bookingFinancials.currencyCode, roomSubtotal: bookingFinancials.roomSubtotal, discountTotal: bookingFinancials.discountTotal, taxTotal: bookingFinancials.taxTotal, additionalChargesTotal: bookingFinancials.additionalChargesTotal, grandTotal: bookingFinancials.grandTotal })
+    .from(bookings).innerJoin(roomTypesTable, eq(roomTypesTable.id, bookings.roomTypeId)).innerJoin(bookingFinancials, eq(bookingFinancials.bookingId, bookings.id))
+    .leftJoin(bookingRooms, and(eq(bookingRooms.bookingId, bookings.id), eq(bookingRooms.allocationStatus, "confirmed"))).leftJoin(rooms, eq(rooms.id, bookingRooms.roomId))
+    .where(eq(bookings.bookingGroupId, bookingGroupId)).orderBy(bookings.createdAt);
+  const bookingIds = roomsInStay.map((room) => room.bookingId);
+  const priceLines = bookingIds.length ? await db.select({ bookingId: bookingPriceLines.bookingId, description: bookingPriceLines.description, quantity: bookingPriceLines.quantity, unitAmount: bookingPriceLines.unitAmount, lineTotal: bookingPriceLines.lineTotal, currencyCode: bookingPriceLines.currencyCode })
+    .from(bookingPriceLines).where(inArray(bookingPriceLines.bookingId, bookingIds)).orderBy(bookingPriceLines.serviceDate) : [];
+  return { ...group, payment: { ...payment, currencyCode: payment.currencyCode.trim() }, rooms: roomsInStay.map((room) => ({ ...room, currencyCode: room.currencyCode.trim(), priceLines: priceLines.filter((line) => line.bookingId === room.bookingId).map(({ bookingId: _bookingId, ...line }) => line) })) };
+}
+
+async function maybeLoadVerifiedCheckoutReceipt(db: ReturnType<typeof getDb>, bookingGroupId: string, paymentId: string) {
+  try { return await loadVerifiedCheckoutReceipt(db, bookingGroupId, paymentId); }
+  catch (error) { console.error("Verified booking receipt could not be loaded", error); return null; }
+}
+
 app.post("/checkout/verify", async (c) => {
   const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
   const providerCode = typeof body?.providerCode === "string" ? body.providerCode : "";
@@ -1534,7 +1559,7 @@ app.post("/checkout/verify", async (c) => {
     if (payment.status === "successful") {
       const [group] = await db.select({ status: bookingGroups.status, reference: bookingGroups.bookingReference }).from(bookingGroups).where(eq(bookingGroups.id, bookingGroupId)).limit(1);
       return group?.status === "confirmed"
-        ? c.json({ status: "confirmed", bookingReference: group.reference })
+        ? c.json({ status: "confirmed", bookingReference: group.reference, receipt: await maybeLoadVerifiedCheckoutReceipt(db, bookingGroupId, payment.paymentId) })
         : c.json({ status: "review_required", message: "Payment was received after the room hold ended. The room is not reserved; contact the hotel to resolve the payment." }, 200);
     }
     const [gateway] = payment.gatewayId ? await db.select().from(paymentGatewayConfigs).where(eq(paymentGatewayConfigs.id, payment.gatewayId)).limit(1) : [];
@@ -1590,7 +1615,7 @@ app.post("/checkout/verify", async (c) => {
         }
         return abandon ? "abandoned" as const : "expired" as const;
       });
-      if (state === "confirmed") return c.json({ status: "confirmed", message: "Payment received. Your reservation is confirmed." }, 200);
+      if (state === "confirmed") return c.json({ status: "confirmed", bookingReference: (await db.select({ reference: bookingGroups.bookingReference }).from(bookingGroups).where(eq(bookingGroups.id, bookingGroupId)).limit(1))[0]?.reference, receipt: await maybeLoadVerifiedCheckoutReceipt(db, bookingGroupId, payment.paymentId), message: "Payment received. Your reservation is confirmed." }, 200);
       if (state === "review_required") return c.json({ status: "review_required", message: "Payment was received after the room hold ended. The room is not reserved; contact the hotel to resolve the payment." }, 200);
       if (state === "abandoned") return c.json({ status: "failed", message: "Checkout cancelled. Payment was not confirmed and the room hold has been released. You can return to rooms and book again." }, 200);
       return c.json({ status: "pending", message: state === "held"
@@ -1633,7 +1658,7 @@ app.post("/checkout/verify", async (c) => {
       return { kind: "confirmed" as const, bookingReference: updatedGroup?.bookingReference };
     });
     if (outcome.kind === "review_required") return c.json({ status: "review_required", message: "Payment was received after the room hold ended. The room is not reserved; contact the hotel to resolve the payment." }, 200);
-    return c.json({ status: "confirmed", bookingReference: outcome.bookingReference, message: "Payment received. Your reservation is confirmed." });
+    return c.json({ status: "confirmed", bookingReference: outcome.bookingReference, receipt: await maybeLoadVerifiedCheckoutReceipt(db, bookingGroupId, payment.paymentId), message: "Payment received. Your reservation is confirmed." });
   } catch (error) {
     console.error("Checkout payment verification failed", error);
     if (abandon && checkoutContext) {
@@ -2031,8 +2056,8 @@ app.get("/admin/bookings", async (c) => {
       childCount: bookings.childCount, source: bookings.source, status: bookings.status, createdAt: bookings.createdAt,
     }).from(bookings).innerJoin(roomTypesTable, eq(bookings.roomTypeId, roomTypesTable.id)).orderBy(sql`${bookings.createdAt} DESC`).limit(250);
     const ids = bookingRows.map((booking) => booking.id);
-    const allocations = ids.length ? await access.db.select({ bookingId: bookingRooms.bookingId, roomNumber: rooms.roomNumber })
-      .from(bookingRooms).innerJoin(rooms, eq(bookingRooms.roomId, rooms.id)).where(inArray(bookingRooms.bookingId, ids)) : [];
+    const allocations = ids.length ? await access.db.select({ bookingId: bookingRooms.bookingId, roomId: bookingRooms.roomId, roomNumber: rooms.roomNumber })
+      .from(bookingRooms).innerJoin(rooms, eq(bookingRooms.roomId, rooms.id)).where(and(inArray(bookingRooms.bookingId, ids), inArray(bookingRooms.allocationStatus, ["held", "confirmed", "checked_in"]))) : [];
     const financials = ids.length ? await access.db.select({ bookingId: bookingFinancials.bookingId, grandTotal: bookingFinancials.grandTotal, currencyCode: bookingFinancials.currencyCode })
       .from(bookingFinancials).where(inArray(bookingFinancials.bookingId, ids)) : [];
     const groupIds = [...new Set(bookingRows.map((booking) => booking.bookingGroupId).filter((id): id is string => Boolean(id)))];
@@ -2041,8 +2066,8 @@ app.get("/admin/bookings", async (c) => {
       amount: payments.amount, currencyCode: payments.currencyCode, method: payments.method, status: payments.status,
       receivedAt: payments.receivedAt, createdAt: payments.createdAt,
     }).from(payments).where(or(inArray(payments.bookingId, ids), ...(groupIds.length ? [inArray(payments.bookingGroupId, groupIds)] : []))).orderBy(sql`${payments.createdAt} DESC`) : [];
-    const allocatedByBooking = new Map<string, string[]>();
-    allocations.forEach(({ bookingId, roomNumber }) => allocatedByBooking.set(bookingId, [...(allocatedByBooking.get(bookingId) ?? []), roomNumber]));
+    const allocatedByBooking = new Map<string, typeof allocations>();
+    allocations.forEach((allocation) => allocatedByBooking.set(allocation.bookingId, [...(allocatedByBooking.get(allocation.bookingId) ?? []), allocation]));
     const totalByBooking = new Map(financials.map((financial) => [financial.bookingId, financial]));
     const paymentByBooking = new Map<string, typeof paymentRows[number]>();
     for (const payment of paymentRows) {
@@ -2050,12 +2075,116 @@ app.get("/admin/bookings", async (c) => {
       if (key && !paymentByBooking.has(key)) paymentByBooking.set(key, payment);
     }
     return c.json({ bookings: bookingRows.map((booking) => ({
-      ...booking, roomNumbers: allocatedByBooking.get(booking.id) ?? [], financial: totalByBooking.get(booking.id) ?? null,
+      ...booking, roomNumbers: (allocatedByBooking.get(booking.id) ?? []).map((room) => room.roomNumber), roomAllocations: allocatedByBooking.get(booking.id) ?? [], financial: totalByBooking.get(booking.id) ?? null,
       payment: paymentByBooking.get(booking.bookingGroupId ?? booking.id) ?? null,
     })) });
   } catch (error) {
     console.error("Reservation list failed", error);
     return c.json({ error: "Reservations are temporarily unavailable." }, 503);
+  }
+});
+
+app.get("/admin/bookings/:id/room-options", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "bookings.manage");
+  if (!access.principal) return c.json({ error: "Sign in to manage room assignments." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to assign or move rooms." }, 403);
+  const bookingId = c.req.param("id");
+  if (!isUuid(bookingId)) return c.json({ error: "Invalid reservation." }, 400);
+  try {
+    const [booking] = await access.db.select({ id: bookings.id, roomTypeId: bookings.roomTypeId, checkIn: bookings.checkIn, checkOut: bookings.checkOut, roomCount: bookings.roomCount, status: bookings.status }).from(bookings).where(eq(bookings.id, bookingId)).limit(1);
+    if (!booking) return c.json({ error: "Reservation not found." }, 404);
+    if (!["confirmed", "checked_in"].includes(booking.status)) return c.json({ error: "Only confirmed reservations can be assigned or moved." }, 409);
+    const [inventory, existing] = await Promise.all([
+      access.db.select({ id: rooms.id, roomNumber: rooms.roomNumber, floor: rooms.floor, operationalStatus: rooms.operationalStatus, housekeepingStatus: rooms.housekeepingStatus })
+        .from(rooms).where(eq(rooms.roomTypeId, booking.roomTypeId)).orderBy(rooms.roomNumber),
+      access.db.select({ roomId: bookingRooms.roomId, allocationStatus: bookingRooms.allocationStatus }).from(bookingRooms).where(eq(bookingRooms.bookingId, bookingId)),
+    ]);
+    const roomIds = inventory.map((room) => room.id);
+    const allocations = roomIds.length ? await access.db.select({ roomId: bookingRooms.roomId, bookingId: bookingRooms.bookingId, allocationStatus: bookingRooms.allocationStatus, bookingStatus: bookings.status, holdExpiresAt: bookings.holdExpiresAt })
+      .from(bookingRooms).innerJoin(bookings, eq(bookings.id, bookingRooms.bookingId)).where(and(
+        inArray(bookingRooms.roomId, roomIds),
+        or(and(gt(bookingRooms.checkOut, booking.checkIn), lt(bookingRooms.checkIn, booking.checkOut)), eq(bookingRooms.allocationStatus, "checked_in")),
+      )) : [];
+    const now = new Date();
+    const blocked = new Set(allocations.filter((row) => row.bookingId !== bookingId
+      && ["held", "confirmed", "checked_in"].includes(row.allocationStatus)
+      && ["hold", "pending_payment", "confirmed", "checked_in"].includes(row.bookingStatus)
+      && (!["hold", "pending_payment"].includes(row.bookingStatus) || Boolean(row.holdExpiresAt && row.holdExpiresAt > now))).map((row) => row.roomId));
+    const assigned = new Set(existing.filter((row) => ["held", "confirmed", "checked_in"].includes(row.allocationStatus)).map((row) => row.roomId));
+    return c.json({ roomCount: booking.roomCount, status: booking.status, rooms: inventory.map((room) => ({
+      ...room, assigned: assigned.has(room.id), available: !blocked.has(room.id) && room.operationalStatus === "operational"
+        && (booking.status !== "checked_in" || ["clean", "inspected"].includes(room.housekeepingStatus)),
+    })) });
+  } catch (error) {
+    console.error("Room assignment options failed", error);
+    return c.json({ error: "Room assignment options are temporarily unavailable." }, 503);
+  }
+});
+
+app.patch("/admin/bookings/:id/rooms", async (c) => {
+  const access = await staffAccess(c, "bookings.manage");
+  if (!access.principal) return c.json({ error: "Sign in to assign or move rooms." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to assign or move rooms." }, 403);
+  const bookingId = c.req.param("id");
+  const body = await c.req.raw.clone().json().catch(() => null) as { roomIds?: unknown } | null;
+  const roomIds = Array.isArray(body?.roomIds) && body.roomIds.every(isUuid) ? body.roomIds as string[] : [];
+  if (!isUuid(bookingId) || !roomIds.length || new Set(roomIds).size !== roomIds.length) return c.json({ error: "Select a unique room for every room in this reservation." }, 400);
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [booking] = await tx.select().from(bookings).where(eq(bookings.id, bookingId)).for("update").limit(1);
+      if (!booking) return { error: "Reservation not found.", status: 404 };
+      if (!["confirmed", "checked_in"].includes(booking.status)) return { error: "Only confirmed reservations can be assigned or moved.", status: 409 };
+      if (roomIds.length !== booking.roomCount) return { error: `Select exactly ${booking.roomCount} room${booking.roomCount === 1 ? "" : "s"} for this reservation.`, status: 400 };
+      const selectedRooms = await tx.select({ id: rooms.id, roomNumber: rooms.roomNumber, roomTypeId: rooms.roomTypeId, operationalStatus: rooms.operationalStatus, housekeepingStatus: rooms.housekeepingStatus })
+        .from(rooms).where(inArray(rooms.id, roomIds)).orderBy(rooms.roomNumber).for("update");
+      if (selectedRooms.length !== roomIds.length || selectedRooms.some((room) => room.roomTypeId !== booking.roomTypeId || room.operationalStatus !== "operational")) return { error: "Choose operational rooms of the same room type as the reservation.", status: 409 };
+      if (booking.status === "checked_in" && selectedRooms.some((room) => !["clean", "inspected"].includes(room.housekeepingStatus))) return { error: "Guests can only be moved into a room marked clean or inspected.", status: 409 };
+      const activeStates = ["held", "confirmed", "checked_in"];
+      const currentRows = await tx.select().from(bookingRooms).where(eq(bookingRooms.bookingId, bookingId)).for("update");
+      const now = new Date();
+      const conflicts = await tx.select({ id: bookingRooms.id, roomId: bookingRooms.roomId, bookingId: bookingRooms.bookingId, allocationStatus: bookingRooms.allocationStatus, bookingStatus: bookings.status, holdExpiresAt: bookings.holdExpiresAt })
+        .from(bookingRooms).innerJoin(bookings, eq(bookings.id, bookingRooms.bookingId)).where(and(
+          inArray(bookingRooms.roomId, roomIds),
+          or(and(gt(bookingRooms.checkOut, booking.checkIn), lt(bookingRooms.checkIn, booking.checkOut)), eq(bookingRooms.allocationStatus, "checked_in")),
+        ));
+      const staleAllocations = conflicts.filter((row) => activeStates.includes(row.allocationStatus)
+        && (!["hold", "pending_payment", "confirmed", "checked_in"].includes(row.bookingStatus)
+          || (["hold", "pending_payment"].includes(row.bookingStatus) && (!row.holdExpiresAt || row.holdExpiresAt <= now))));
+      if (staleAllocations.length) await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now })
+        .where(inArray(bookingRooms.id, staleAllocations.map((row) => row.id)));
+      const blocked = conflicts.find((row) => row.bookingId !== bookingId && activeStates.includes(row.allocationStatus)
+        && !staleAllocations.some((stale) => stale.id === row.id)
+        && ["hold", "pending_payment", "confirmed", "checked_in"].includes(row.bookingStatus)
+        && (!["hold", "pending_payment"].includes(row.bookingStatus) || Boolean(row.holdExpiresAt && row.holdExpiresAt > now)));
+      if (blocked) return { error: "One of those rooms is no longer available for the selected dates. Refresh and choose another room.", status: 409 };
+      const allocationStatus = booking.status === "checked_in" ? "checked_in" : "confirmed";
+      const targets = new Set(roomIds);
+      for (const current of currentRows) if (activeStates.includes(current.allocationStatus) && !targets.has(current.roomId)) {
+        await tx.update(bookingRooms).set({ allocationStatus: "released", releasedAt: now }).where(eq(bookingRooms.id, current.id));
+        if (booking.status === "checked_in") {
+          const [room] = await tx.select({ roomNumber: rooms.roomNumber, housekeepingStatus: rooms.housekeepingStatus }).from(rooms).where(eq(rooms.id, current.roomId)).limit(1);
+          if (room && room.housekeepingStatus !== "dirty") {
+            await tx.update(rooms).set({ housekeepingStatus: "dirty", updatedAt: now }).where(eq(rooms.id, current.roomId));
+            await tx.insert(roomStatusHistory).values({ roomId: current.roomId, statusDomain: "housekeeping", oldStatus: room.housekeepingStatus, newStatus: "dirty", reason: `Guest moved to another room; room ${room.roomNumber} needs cleaning`, changedBy: access.principal!.userId });
+          }
+          await tx.insert(housekeepingTasks).values({ roomId: current.roomId, taskType: "checkout_clean", priority: "normal", status: "open", createdBy: access.principal!.userId, notes: `Room ${room?.roomNumber ?? ""} was vacated during a room move for reservation ${booking.bookingReference}.` });
+        }
+      }
+      for (const roomId of roomIds) {
+        const existing = currentRows.find((row) => row.roomId === roomId);
+        if (existing) await tx.update(bookingRooms).set({ checkIn: booking.checkIn, checkOut: booking.checkOut, allocationStatus, releasedAt: null, assignedAt: now }).where(eq(bookingRooms.id, existing.id));
+        else await tx.insert(bookingRooms).values({ bookingId, roomId, checkIn: booking.checkIn, checkOut: booking.checkOut, allocationStatus, assignedAt: now });
+      }
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "booking.rooms.assigned", entityType: "booking", entityId: bookingId, requestId: c.req.header("cf-ray")?.slice(0, 100) ?? crypto.randomUUID(), beforeData: { roomIds: currentRows.filter((row) => activeStates.includes(row.allocationStatus)).map((row) => row.roomId) }, afterData: { roomIds, bookingStatus: booking.status } });
+      return { roomNumbers: selectedRooms.sort((left, right) => left.roomNumber.localeCompare(right.roomNumber, undefined, { numeric: true })).map((room) => room.roomNumber) };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status as 400 | 404 | 409);
+    return c.json({ roomNumbers: result.roomNumbers, message: `Room assignment saved: ${result.roomNumbers.join(", ")}.` });
+  } catch (error) {
+    if ((error as { code?: string }).code === "23P01") return c.json({ error: "That room was just assigned to another stay. Refresh and choose another room." }, 409);
+    console.error("Room assignment update failed", error);
+    return c.json({ error: "Room assignment could not be saved." }, 503);
   }
 });
 
@@ -2684,6 +2813,436 @@ app.post("/admin/finance/expenses/:id/pay", async (c) => {
     if ("error" in result) return c.json({ error: result.error }, result.status);
     return c.json({ expense: result.expense, message: "Expense marked as paid." });
   } catch (error) { console.error("Expense payment record failed", error); return c.json({ error: "The expense payment could not be recorded." }, 503); }
+});
+
+const siteminderTestBaseUrl = "https://tpi-pmsx.preprod.siteminderlabs.com";
+function validSiteMinderUrl(value: unknown) {
+  if (typeof value !== "string") return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password
+      && (parsed.hostname === "siteminder.com" || parsed.hostname.endsWith(".siteminder.com") || parsed.hostname === "siteminderlabs.com" || parsed.hostname.endsWith(".siteminderlabs.com"));
+  } catch { return false; }
+}
+function safeDistributionConnection(row: typeof distributionConnections.$inferSelect) {
+  return {
+    id: row.id, providerCode: row.providerCode, environment: row.environment, status: row.status,
+    pmsCode: row.pmsCode, hotelCode: row.hotelCode, restBaseUrl: row.restBaseUrl, soapEndpoint: row.soapEndpoint,
+    currencyCode: row.currencyCode.trim(), pricingModel: row.pricingModel,
+    hasCredentials: Boolean(row.credentialCiphertext && row.credentialNonce),
+    lastTestedAt: row.lastTestedAt, lastTestStatus: row.lastTestStatus, lastError: row.lastError, updatedAt: row.updatedAt,
+  };
+}
+
+app.get("/admin/distribution", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "distribution.read");
+  if (!access.principal) return c.json({ error: "Sign in to review channel connections." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to view channel connections." }, 403);
+  try {
+    const [connections, roomTypes, ratePlanRows] = await Promise.all([
+      access.db.select().from(distributionConnections).orderBy(distributionConnections.providerCode, distributionConnections.environment),
+      access.db.select({ id: roomTypesTable.id, name: roomTypesTable.name, maxOccupancy: roomTypesTable.maxOccupancy }).from(roomTypesTable).where(eq(roomTypesTable.isBookable, true)).orderBy(roomTypesTable.name),
+      access.db.select({ id: ratePlans.id, name: ratePlans.name, code: ratePlans.code }).from(ratePlans).where(eq(ratePlans.isActive, true)).orderBy(ratePlans.name),
+    ]);
+    const ids = connections.map((row) => row.id);
+    const [channels, mappings, events] = ids.length ? await Promise.all([
+      access.db.select().from(distributionChannelAccounts).where(inArray(distributionChannelAccounts.connectionId, ids)).orderBy(distributionChannelAccounts.displayName),
+      access.db.select().from(distributionRoomMappings).where(inArray(distributionRoomMappings.connectionId, ids)).orderBy(distributionRoomMappings.externalRoomTypeName, distributionRoomMappings.externalRatePlanName),
+      access.db.select().from(distributionSyncEvents).where(inArray(distributionSyncEvents.connectionId, ids)).orderBy(sql`${distributionSyncEvents.createdAt} DESC`).limit(30),
+    ]) : [[], [], []];
+    return c.json({ connections: connections.map(safeDistributionConnection), channels, mappings, events, roomTypes, ratePlans: ratePlanRows, canManage: access.principal.isSuperAdministrator || (await staffAccess(c, "distribution.manage")).allowed });
+  } catch (error) {
+    console.error("Distribution setup load failed", error);
+    return c.json({ error: "Channel connection records are unavailable. Apply migration 0018_distribution_channel_setup.sql, then refresh." }, 503);
+  }
+});
+
+app.put("/admin/distribution/siteminder", async (c) => {
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "distribution.manage");
+  if (!access.principal) return c.json({ error: "Sign in to configure SiteMinder." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to configure channel connections." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: "Enter the SiteMinder connection details." }, 400);
+  const environment = body.environment === "production" ? "production" : body.environment === "test" ? "test" : "";
+  const pmsCode = typeof body.pmsCode === "string" ? body.pmsCode.trim() : "";
+  const hotelCode = typeof body.hotelCode === "string" ? body.hotelCode.trim() : "";
+  const currencyCode = typeof body.currencyCode === "string" ? body.currencyCode.trim().toUpperCase() : "NGN";
+  const pricingModel = body.pricingModel === "OBP" ? "OBP" : body.pricingModel === "PDP" ? "PDP" : "";
+  const restBaseUrl = environment === "test" ? siteminderTestBaseUrl : typeof body.restBaseUrl === "string" ? body.restBaseUrl.trim().replace(/\/$/, "") : "";
+  const soapEndpoint = environment === "test" ? `${siteminderTestBaseUrl}/webservices/${encodeURIComponent(typeof body.requestorId === "string" ? body.requestorId.trim() : pmsCode)}` : typeof body.soapEndpoint === "string" ? body.soapEndpoint.trim() : "";
+  if (!environment || !pmsCode || pmsCode.length > 120 || !hotelCode || hotelCode.length > 120 || !/^[A-Z]{3}$/.test(currencyCode) || !pricingModel)
+    return c.json({ error: "Choose an environment, PMS code, hotel code, currency, and pricing model." }, 400);
+  if (!validSiteMinderUrl(restBaseUrl) || !validSiteMinderUrl(soapEndpoint)) return c.json({ error: "Use HTTPS SiteMinder endpoints supplied by the SiteMinder integration team." }, 400);
+  const username = typeof body.username === "string" ? body.username.trim() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+  if (username.length > 254 || password.length > 500) return c.json({ error: "Check the SiteMinder credential lengths." }, 400);
+  try {
+    const [existing] = await access.db.select().from(distributionConnections).where(and(eq(distributionConnections.providerCode, "siteminder_pmsxchange"), eq(distributionConnections.environment, environment))).limit(1);
+    let credentials = existing?.credentialCiphertext && existing.credentialNonce
+      ? JSON.parse(await decryptGatewayCredential(existing.credentialCiphertext, existing.credentialNonce, c.env.PAYMENT_CONFIG_KEK)) as { username: string; password: string }
+      : { username: "", password: "" };
+    if (username) credentials.username = username;
+    if (password) credentials.password = password;
+    if (!credentials.username || !credentials.password) return c.json({ error: "Enter the SiteMinder PMS-level username and password." }, 400);
+    const encrypted = await encryptGatewayCredential(JSON.stringify(credentials), c.env.PAYMENT_CONFIG_KEK);
+    const [connection] = await access.db.insert(distributionConnections).values({
+      providerCode: "siteminder_pmsxchange", environment, status: "draft", pmsCode, hotelCode, restBaseUrl, soapEndpoint,
+      currencyCode, pricingModel, credentialCiphertext: encrypted.ciphertext, credentialNonce: encrypted.nonce,
+      createdBy: access.principal.userId, updatedBy: access.principal.userId,
+    }).onConflictDoUpdate({ target: [distributionConnections.providerCode, distributionConnections.environment], set: {
+      status: "draft", pmsCode, hotelCode, restBaseUrl, soapEndpoint, currencyCode, pricingModel,
+      credentialCiphertext: encrypted.ciphertext, credentialNonce: encrypted.nonce, lastError: null, updatedBy: access.principal.userId, updatedAt: new Date(),
+    } }).returning();
+    for (const [channelCode, displayName] of [["booking_com", "Booking.com"], ["expedia", "Expedia"]] as const) {
+      await access.db.insert(distributionChannelAccounts).values({ connectionId: connection.id, channelCode, displayName, createdBy: access.principal.userId, updatedBy: access.principal.userId }).onConflictDoNothing();
+    }
+    return c.json({ connection: safeDistributionConnection(connection), message: "SiteMinder settings saved securely. Test the connection to load the room and rate mappings." });
+  } catch (error) {
+    console.error("SiteMinder connection save failed", error);
+    return c.json({ error: "SiteMinder settings could not be saved. Check that migration 0018_distribution_channel_setup.sql is applied and the encryption key is configured." }, 503);
+  }
+});
+
+app.post("/admin/distribution/siteminder/test", async (c) => {
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "distribution.manage");
+  if (!access.principal) return c.json({ error: "Sign in to test SiteMinder." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to test channel connections." }, 403);
+  const body = await c.req.json().catch(() => null) as { environment?: unknown } | null;
+  const environment = body?.environment === "production" ? "production" : "test";
+  try {
+    const [connection] = await access.db.select().from(distributionConnections).where(and(eq(distributionConnections.providerCode, "siteminder_pmsxchange"), eq(distributionConnections.environment, environment))).limit(1);
+    if (!connection || !connection.credentialCiphertext || !connection.credentialNonce || !connection.pmsCode || !connection.hotelCode || !connection.restBaseUrl)
+      return c.json({ error: "Save the SiteMinder account details before testing the connection." }, 409);
+    const credentials = JSON.parse(await decryptGatewayCredential(connection.credentialCiphertext, connection.credentialNonce, c.env.PAYMENT_CONFIG_KEK)) as { username: string; password: string };
+    const traceToken = crypto.randomUUID();
+    const endpoint = `${connection.restBaseUrl}/core-api/pmses/${encodeURIComponent(connection.pmsCode)}/hotels/${encodeURIComponent(connection.hotelCode)}/room-rates`;
+    const response = await fetch(endpoint, {
+      method: "GET", redirect: "error", signal: AbortSignal.timeout(15000),
+      headers: { Authorization: `Basic ${btoa(`${credentials.username}:${credentials.password}`)}`, "X-SM-TRACE-TOKEN": traceToken, Accept: "application/json" },
+    });
+    const payload = await response.json().catch(() => null) as unknown;
+    if (!response.ok || !Array.isArray(payload)) {
+      const summary = response.status === 401 ? "SiteMinder rejected the credentials." : response.status === 404 ? "SiteMinder could not find this PMS or hotel code." : response.status === 429 ? "SiteMinder rate limited the request. Wait briefly, then retry." : !response.ok ? `SiteMinder returned HTTP ${response.status}.` : "SiteMinder returned an unexpected room and rate response.";
+      await access.db.transaction(async (tx) => {
+        await tx.update(distributionConnections).set({ status: "error", lastTestedAt: new Date(), lastTestStatus: "failed", lastError: summary, updatedAt: new Date() }).where(eq(distributionConnections.id, connection.id));
+        await tx.insert(distributionSyncEvents).values({ connectionId: connection.id, direction: "outbound", eventType: "connection_test", status: "failed", traceToken, httpStatus: response.status, summary });
+      });
+      return c.json({ error: summary }, 502);
+    }
+    const mappings = payload.slice(0, 1000).flatMap((raw) => {
+      if (!raw || typeof raw !== "object") return [];
+      const row = raw as Record<string, unknown>;
+      const roomCode = typeof row.roomTypeCode === "string" ? row.roomTypeCode.trim() : "";
+      if (!roomCode) return [];
+      return [{ roomCode, rateCode: typeof row.ratePlanCode === "string" ? row.ratePlanCode.trim() : "", roomName: typeof row.roomTypeName === "string" ? row.roomTypeName.trim().slice(0, 160) : roomCode, rateName: typeof row.ratePlanName === "string" ? row.ratePlanName.trim().slice(0, 160) : "" }];
+    });
+    await access.db.transaction(async (tx) => {
+      for (const row of mappings) {
+        const [existing] = await tx.select({ id: distributionRoomMappings.id }).from(distributionRoomMappings).where(and(eq(distributionRoomMappings.connectionId, connection.id), eq(distributionRoomMappings.externalRoomTypeCode, row.roomCode), eq(distributionRoomMappings.externalRatePlanCode, row.rateCode))).limit(1);
+        if (existing) await tx.update(distributionRoomMappings).set({ externalRoomTypeName: row.roomName, externalRatePlanName: row.rateName, lastSyncedAt: new Date(), updatedAt: new Date() }).where(eq(distributionRoomMappings.id, existing.id));
+        else await tx.insert(distributionRoomMappings).values({ connectionId: connection.id, externalRoomTypeCode: row.roomCode, externalRatePlanCode: row.rateCode, externalRoomTypeName: row.roomName, externalRatePlanName: row.rateName, lastSyncedAt: new Date() });
+      }
+      await tx.update(distributionConnections).set({ status: "connected", lastTestedAt: new Date(), lastTestStatus: "succeeded", lastError: null, updatedAt: new Date() }).where(eq(distributionConnections.id, connection.id));
+      await tx.insert(distributionSyncEvents).values({ connectionId: connection.id, direction: "outbound", eventType: "connection_test", status: "succeeded", traceToken, httpStatus: response.status, summary: `SiteMinder connection verified; ${mappings.length} room and rate mappings retrieved.` });
+    });
+    return c.json({ message: `Connection verified. Retrieved ${mappings.length} SiteMinder room and rate mappings.`, mappingCount: mappings.length });
+  } catch (error) {
+    console.error("SiteMinder connection test failed", error);
+    return c.json({ error: error instanceof Error && error.name === "TimeoutError" ? "SiteMinder did not respond within 15 seconds. Try again later." : "SiteMinder could not be reached. Check the environment and connection settings." }, 502);
+  }
+});
+
+app.patch("/admin/distribution/siteminder/:id/mappings", async (c) => {
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "distribution.manage");
+  if (!access.principal) return c.json({ error: "Sign in to map the SiteMinder room and rate plans." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage room mappings." }, 403);
+  const connectionId = c.req.param("id");
+  const body = await c.req.json().catch(() => null) as { mappings?: unknown } | null;
+  if (!isUuid(connectionId) || !Array.isArray(body?.mappings) || body.mappings.length > 1000) return c.json({ error: "Provide valid room mappings." }, 400);
+  const mapped = body.mappings as Array<{ id?: unknown; roomTypeId?: unknown; ratePlanId?: unknown; isActive?: unknown }>;
+  if (mapped.some((row) => !isUuid(row.id) || row.roomTypeId !== null && !isUuid(row.roomTypeId) || row.ratePlanId !== null && !isUuid(row.ratePlanId) || Boolean(row.roomTypeId) !== Boolean(row.ratePlanId) || typeof row.isActive !== "boolean")) return c.json({ error: "Choose both a room type and rate plan for each completed mapping." }, 400);
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [connection] = await tx.select({ id: distributionConnections.id }).from(distributionConnections).where(eq(distributionConnections.id, connectionId)).for("update").limit(1);
+      if (!connection) return { error: "Channel manager connection not found.", status: 404 as const };
+      const allowedIds = mapped.map((row) => row.id as string);
+      const rows = allowedIds.length ? await tx.select({ id: distributionRoomMappings.id, connectionId: distributionRoomMappings.connectionId }).from(distributionRoomMappings).where(inArray(distributionRoomMappings.id, allowedIds)) : [];
+      if (rows.length !== allowedIds.length || rows.some((row) => row.connectionId !== connectionId)) return { error: "One or more room mappings no longer exist. Refresh and try again.", status: 409 as const };
+      for (const row of mapped) await tx.update(distributionRoomMappings).set({ roomTypeId: row.roomTypeId as string | null, ratePlanId: row.ratePlanId as string | null, isActive: row.isActive as boolean, updatedAt: new Date() }).where(eq(distributionRoomMappings.id, row.id as string));
+      await tx.insert(distributionSyncEvents).values({ connectionId, direction: "outbound", eventType: "room_mapping_update", status: "succeeded", summary: `Saved ${mapped.length} room and rate mappings.` });
+      return { saved: mapped.length };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ message: `${result.saved} room and rate mappings saved.` });
+  } catch (error) {
+    console.error("Distribution room mapping update failed", error);
+    return c.json({ error: (error as { code?: string }).code === "23505" ? "A room and rate plan are already linked. Each PMS room/rate pair can only be mapped once." : "Room and rate mappings could not be saved." }, 409);
+  }
+});
+
+app.patch("/admin/distribution/siteminder/:id/channels/:channelCode", async (c) => {
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "distribution.manage");
+  if (!access.principal) return c.json({ error: "Sign in to update channel setup." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to update channel setup." }, 403);
+  const connectionId = c.req.param("id"), channelCode = c.req.param("channelCode");
+  if (!isUuid(connectionId) || !["booking_com", "expedia"].includes(channelCode)) return c.json({ error: "Choose a supported channel." }, 400);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const externalPropertyId = typeof body?.externalPropertyId === "string" ? body.externalPropertyId.trim() : "";
+  const notes = typeof body?.notes === "string" ? body.notes.trim() : "";
+  const setupStatus = ["not_started", "pending_external", "ready", "paused", "error"].includes(String(body?.setupStatus)) ? String(body?.setupStatus) : "";
+  if (externalPropertyId.length > 160 || notes.length > 2000 || !setupStatus) return c.json({ error: "Enter a valid channel property ID, setup status, and notes." }, 400);
+  try {
+    const [updated] = await access.db.update(distributionChannelAccounts).set({ externalPropertyId: externalPropertyId || null, notes: notes || null, setupStatus, updatedBy: access.principal.userId, updatedAt: new Date() }).where(and(eq(distributionChannelAccounts.connectionId, connectionId), eq(distributionChannelAccounts.channelCode, channelCode))).returning();
+    if (!updated) return c.json({ error: "Set up the SiteMinder API connection first." }, 409);
+    await access.db.insert(distributionSyncEvents).values({ connectionId, channelAccountId: updated.id, direction: "outbound", eventType: "channel_setup_update", status: "succeeded", summary: `${updated.displayName} setup status changed to ${setupStatus.replaceAll("_", " ")}.` });
+    return c.json({ channel: updated, message: `${updated.displayName} setup details saved.` });
+  } catch (error) {
+    console.error("Distribution channel setup update failed", error);
+    return c.json({ error: "Channel setup details could not be saved." }, 503);
+  }
+});
+
+type DailyClosePreviewItem = {
+  itemKey: string; category: "gateway_settlement" | "cash_bank_receipt" | "manual_refund" | "expense_payment" | "booking_total";
+  sourceCode: string; label: string; currencyCode: string; direction: "inflow" | "outflow" | "info";
+  requiresActual: boolean; recordCount: number; expectedAmount: string;
+};
+
+async function buildDailyClosePreview(db: ReturnType<typeof getDb>, businessDate: string): Promise<DailyClosePreviewItem[]> {
+  const start = new Date(`${businessDate}T00:00:00.000+01:00`);
+  const end = new Date(start.getTime() + 86400000);
+  const lineMap = new Map<string, DailyClosePreviewItem>();
+  const addLine = (line: DailyClosePreviewItem) => {
+    const existing = lineMap.get(line.itemKey);
+    if (existing) {
+      existing.expectedAmount = (Number(existing.expectedAmount) + Number(line.expectedAmount)).toFixed(2);
+      existing.recordCount += line.recordCount;
+    } else lineMap.set(line.itemKey, line);
+  };
+  const [bookingPayments, serviceReceipts, refundTotals, expensePayments, bookingTotals] = await Promise.all([
+    db.select({ providerCode: payments.providerCode, method: payments.method, currencyCode: payments.currencyCode, amount: sql<string>`coalesce(sum(${payments.amount}), 0)::text`, count: sql<number>`count(*)::int` })
+      .from(payments).where(and(inArray(payments.status, ["successful", "partially_refunded", "refunded"]), gte(payments.receivedAt, start), lt(payments.receivedAt, end)))
+      .groupBy(payments.providerCode, payments.method, payments.currencyCode),
+    db.select({ method: serviceSales.paymentMethod, currencyCode: serviceSales.currencyCode, amount: sql<string>`coalesce(sum(${serviceSales.totalAmount}), 0)::text`, count: sql<number>`count(*)::int` })
+      .from(serviceSales).where(and(eq(serviceSales.paymentStatus, "paid"), gte(serviceSales.paidAt, start), lt(serviceSales.paidAt, end)))
+      .groupBy(serviceSales.paymentMethod, serviceSales.currencyCode),
+    db.select({ currencyCode: refunds.currencyCode, amount: sql<string>`coalesce(sum(${refunds.amount}), 0)::text`, count: sql<number>`count(*)::int` })
+      .from(refunds).where(and(eq(refunds.status, "succeeded"), gte(refunds.completedAt, start), lt(refunds.completedAt, end))).groupBy(refunds.currencyCode),
+    db.select({ method: expenses.paymentMethod, currencyCode: expenses.currencyCode, amount: sql<string>`coalesce(sum(${expenses.amount}), 0)::text`, count: sql<number>`count(*)::int` })
+      .from(expenses).where(and(eq(expenses.paymentStatus, "paid"), gte(expenses.paidAt, start), lt(expenses.paidAt, end))).groupBy(expenses.paymentMethod, expenses.currencyCode),
+    db.select({ currencyCode: bookingFinancials.currencyCode, amount: sql<string>`coalesce(sum(${bookingFinancials.grandTotal}), 0)::text`, count: sql<number>`count(*)::int` })
+      .from(bookingFinancials).innerJoin(bookings, eq(bookings.id, bookingFinancials.bookingId))
+      .where(and(inArray(bookings.status, ["confirmed", "checked_in", "checked_out"]), gte(bookings.createdAt, start), lt(bookings.createdAt, end)))
+      .groupBy(bookingFinancials.currencyCode),
+  ]);
+  for (const row of bookingPayments) {
+    const currency = row.currencyCode.trim();
+    if (row.providerCode) {
+      const provider = row.providerCode.toLowerCase();
+      addLine({ itemKey: `gateway:${provider}:${currency}`, category: "gateway_settlement", sourceCode: provider, label: `Gateway settlement · ${provider.replaceAll("_", " ")}`, currencyCode: currency, direction: "inflow", requiresActual: true, recordCount: row.count, expectedAmount: Number(row.amount).toFixed(2) });
+    } else {
+      const method = (row.method || "other").toLowerCase();
+      addLine({ itemKey: `receipt:${method}:${currency}`, category: "cash_bank_receipt", sourceCode: method, label: `Recorded receipts · ${method.replaceAll("_", " ")}`, currencyCode: currency, direction: "inflow", requiresActual: true, recordCount: row.count, expectedAmount: Number(row.amount).toFixed(2) });
+    }
+  }
+  for (const row of serviceReceipts) {
+    const method = (row.method || "other").toLowerCase(), currency = row.currencyCode.trim();
+    addLine({ itemKey: `receipt:${method}:${currency}`, category: "cash_bank_receipt", sourceCode: method, label: `Recorded receipts · ${method.replaceAll("_", " ")}`, currencyCode: currency, direction: "inflow", requiresActual: true, recordCount: row.count, expectedAmount: Number(row.amount).toFixed(2) });
+  }
+  for (const row of refundTotals) {
+    const currency = row.currencyCode.trim();
+    addLine({ itemKey: `refund:manual:${currency}`, category: "manual_refund", sourceCode: "manual", label: "Manual refund transfers", currencyCode: currency, direction: "outflow", requiresActual: true, recordCount: row.count, expectedAmount: Number(row.amount).toFixed(2) });
+  }
+  for (const row of expensePayments) {
+    const method = (row.method || "other").toLowerCase(), currency = row.currencyCode.trim();
+    addLine({ itemKey: `expense:${method}:${currency}`, category: "expense_payment", sourceCode: method, label: `Paid expenses · ${method.replaceAll("_", " ")}`, currencyCode: currency, direction: "outflow", requiresActual: true, recordCount: row.count, expectedAmount: Number(row.amount).toFixed(2) });
+  }
+  for (const row of bookingTotals) {
+    const currency = row.currencyCode.trim();
+    addLine({ itemKey: `booking-total:${currency}`, category: "booking_total", sourceCode: "bookings", label: "Confirmed booking value created", currencyCode: currency, direction: "info", requiresActual: false, recordCount: row.count, expectedAmount: Number(row.amount).toFixed(2) });
+  }
+  return [...lineMap.values()].sort((left, right) => left.currencyCode.localeCompare(right.currencyCode) || left.category.localeCompare(right.category) || left.sourceCode.localeCompare(right.sourceCode));
+}
+
+function dailyCloseItemView(item: typeof dailyFinanceCloseItems.$inferSelect) {
+  const expected = Number(item.expectedAmount), actual = item.actualAmount === null ? null : Number(item.actualAmount);
+  const variance = actual === null ? null : Math.round((actual - expected) * 100) / 100;
+  const state = !item.requiresActual ? "informational" : actual === null ? "missing" : Math.abs(variance ?? 0) <= 0.01 ? "matched" : item.resolvedBy && item.resolvedAt && item.resolutionNotes ? "resolved" : "mismatch";
+  return { ...item, expectedAmount: item.expectedAmount, actualAmount: item.actualAmount, variance, state };
+}
+
+app.get("/admin/finance/daily-close", async (c) => {
+  noStore(c);
+  const access = await staffAccess(c, "payments.read");
+  if (!access.principal) return c.json({ error: "Sign in to review the daily close." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to review daily finance." }, 403);
+  const businessDate = c.req.query("businessDate") ?? "";
+  if (!validStayDate(businessDate)) return c.json({ error: "Choose a valid business date." }, 400);
+  try {
+    const [close] = await access.db.select().from(dailyFinanceCloses).where(eq(dailyFinanceCloses.businessDate, businessDate)).limit(1);
+    if (!close) {
+      const preview = await buildDailyClosePreview(access.db, businessDate);
+      return c.json({ close: null, items: preview.map((item) => ({ ...item, id: `preview:${item.itemKey}`, actualAmount: null, externalReference: null, notes: null, resolutionNotes: null, resolvedBy: null, resolvedAt: null, variance: null, state: item.requiresActual ? "missing" : "informational" })), canManage: access.principal.isSuperAdministrator || (await staffAccess(c, "payments.manage")).allowed });
+    }
+    const items = await access.db.select().from(dailyFinanceCloseItems).where(eq(dailyFinanceCloseItems.closeId, close.id))
+      .orderBy(dailyFinanceCloseItems.currencyCode, dailyFinanceCloseItems.category, dailyFinanceCloseItems.sourceCode);
+    return c.json({ close, items: items.map(dailyCloseItemView), canManage: access.principal.isSuperAdministrator || (await staffAccess(c, "payments.manage")).allowed });
+  } catch (error) {
+    console.error("Daily finance close load failed", error);
+    return c.json({ error: "Daily close records are unavailable. Apply migration 0017_daily_finance_close.sql, then refresh." }, 503);
+  }
+});
+
+app.post("/admin/finance/daily-close", async (c) => {
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to start the daily close." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to manage the daily close." }, 403);
+  const body = await c.req.json().catch(() => null) as { businessDate?: unknown } | null;
+  const businessDate = typeof body?.businessDate === "string" ? body.businessDate : "";
+  if (!validStayDate(businessDate)) return c.json({ error: "Choose a valid business date." }, 400);
+  try {
+    const preview = await buildDailyClosePreview(access.db, businessDate);
+    const result = await access.db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(dailyFinanceCloses).where(eq(dailyFinanceCloses.businessDate, businessDate)).for("update").limit(1);
+      if (existing) return { close: existing, created: false };
+      const [close] = await tx.insert(dailyFinanceCloses).values({ businessDate, openedBy: access.principal!.userId }).returning();
+      if (preview.length) await tx.insert(dailyFinanceCloseItems).values(preview.map((item) => ({ ...item, closeId: close.id })));
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "finance.daily_close.opened", entityType: "daily_finance_close", entityId: close.id, afterData: { businessDate, itemCount: preview.length } });
+      return { close, created: true };
+    });
+    if (!result.created) return c.json({ close: result.close, message: "A close already exists for this date. Refresh its expected totals to continue." }, 409);
+    return c.json({ close: result.close, message: "Daily close started. Review each payment source and enter the actual statement or counted amount." }, 201);
+  } catch (error) {
+    if ((error as { code?: string }).code === "23505") return c.json({ error: "A daily close for this date was opened by another staff member. Refresh the page." }, 409);
+    console.error("Daily finance close start failed", error);
+    return c.json({ error: "The daily close could not be started. Apply migration 0017_daily_finance_close.sql, then refresh." }, 503);
+  }
+});
+
+app.post("/admin/finance/daily-close/:id/refresh", async (c) => {
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to refresh this close." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to refresh finance records." }, 403);
+  const closeId = c.req.param("id");
+  if (!isUuid(closeId)) return c.json({ error: "Invalid daily close." }, 400);
+  try {
+    const [existingClose] = await access.db.select().from(dailyFinanceCloses).where(eq(dailyFinanceCloses.id, closeId)).limit(1);
+    if (!existingClose) return c.json({ error: "Daily close not found." }, 404);
+    if (existingClose.status !== "open") return c.json({ error: "A closed date cannot be refreshed or altered." }, 409);
+    const preview = await buildDailyClosePreview(access.db, existingClose.businessDate);
+    await access.db.transaction(async (tx) => {
+      const [close] = await tx.select().from(dailyFinanceCloses).where(eq(dailyFinanceCloses.id, closeId)).for("update").limit(1);
+      if (!close || close.status !== "open") throw new Error("CLOSE_LOCKED");
+      const current = await tx.select().from(dailyFinanceCloseItems).where(eq(dailyFinanceCloseItems.closeId, closeId)).for("update");
+      const existing = new Map(current.map((item) => [item.itemKey, item]));
+      const seen = new Set<string>();
+      for (const item of preview) {
+        seen.add(item.itemKey);
+        const previous = existing.get(item.itemKey);
+        if (!previous) {
+          await tx.insert(dailyFinanceCloseItems).values({ ...item, closeId });
+          continue;
+        }
+        const changed = Math.abs(Number(previous.expectedAmount) - Number(item.expectedAmount)) > 0.001;
+        await tx.update(dailyFinanceCloseItems).set({ label: item.label, category: item.category, sourceCode: item.sourceCode, direction: item.direction, requiresActual: item.requiresActual, recordCount: item.recordCount, expectedAmount: item.expectedAmount, ...(changed ? { resolvedBy: null, resolvedAt: null, resolutionNotes: null } : {}), updatedAt: new Date() }).where(eq(dailyFinanceCloseItems.id, previous.id));
+      }
+      for (const item of current) if (!seen.has(item.itemKey) && Number(item.expectedAmount) !== 0) {
+        await tx.update(dailyFinanceCloseItems).set({ expectedAmount: "0.00", recordCount: 0, resolvedBy: null, resolvedAt: null, resolutionNotes: null, updatedAt: new Date() }).where(eq(dailyFinanceCloseItems.id, item.id));
+      }
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "finance.daily_close.refreshed", entityType: "daily_finance_close", entityId: closeId, afterData: { businessDate: close.businessDate, currentSourceCount: preview.length } });
+    });
+    return c.json({ message: "Expected totals refreshed. Existing counts, references, and notes were kept; any variance affected by changed totals must be reviewed again." });
+  } catch (error) {
+    if (error instanceof Error && error.message === "CLOSE_LOCKED") return c.json({ error: "This close is no longer open." }, 409);
+    console.error("Daily finance close refresh failed", error);
+    return c.json({ error: "Expected totals could not be refreshed." }, 503);
+  }
+});
+
+app.patch("/admin/finance/daily-close/:id/items/:itemId", async (c) => {
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to update this reconciliation." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to reconcile daily finance." }, 403);
+  const closeId = c.req.param("id"), itemId = c.req.param("itemId");
+  if (!isUuid(closeId) || !isUuid(itemId)) return c.json({ error: "Invalid close item." }, 400);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || (body.actualAmount !== undefined && body.actualAmount !== null && body.actualAmount !== "" && (!Number.isFinite(Number(body.actualAmount)) || Number(body.actualAmount) < 0 || Number(body.actualAmount) > 999999999999 || Math.round(Number(body.actualAmount) * 100) !== Number(body.actualAmount) * 100)))
+    return c.json({ error: "Enter a valid non-negative actual amount." }, 400);
+  const externalReference = typeof body.externalReference === "string" ? body.externalReference.trim() : "";
+  const notes = typeof body.notes === "string" ? body.notes.trim() : "";
+  const resolutionNotes = typeof body.resolutionNotes === "string" ? body.resolutionNotes.trim() : "";
+  const resolveVariance = body.resolveVariance === true;
+  if (externalReference.length > 180 || notes.length > 2000 || resolutionNotes.length > 1200) return c.json({ error: "Check the reference and note lengths." }, 400);
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [close] = await tx.select().from(dailyFinanceCloses).where(eq(dailyFinanceCloses.id, closeId)).for("update").limit(1);
+      if (!close) return { error: "Daily close not found.", status: 404 as const };
+      if (close.status !== "open") return { error: "This date is closed and its records are locked.", status: 409 as const };
+      const [item] = await tx.select().from(dailyFinanceCloseItems).where(and(eq(dailyFinanceCloseItems.id, itemId), eq(dailyFinanceCloseItems.closeId, closeId))).for("update").limit(1);
+      if (!item) return { error: "Reconciliation line not found.", status: 404 as const };
+      const actualValue = body.actualAmount === undefined ? item.actualAmount === null ? null : Number(item.actualAmount) : body.actualAmount === null || body.actualAmount === "" ? null : Number(body.actualAmount);
+      const variance = actualValue === null ? null : Math.round((actualValue - Number(item.expectedAmount)) * 100) / 100;
+      const isMismatch = variance !== null && Math.abs(variance) > 0.01;
+      if (resolveVariance && (!isMismatch || !resolutionNotes)) return { error: "Enter a reason for the difference before resolving it." , status: 400 as const };
+      const [updated] = await tx.update(dailyFinanceCloseItems).set({
+        actualAmount: actualValue === null ? null : actualValue.toFixed(2),
+        externalReference: externalReference || null, notes: notes || null,
+        resolutionNotes: resolveVariance ? resolutionNotes : null,
+        resolvedBy: resolveVariance ? access.principal!.userId : null,
+        resolvedAt: resolveVariance ? new Date() : null, updatedAt: new Date(),
+      }).where(eq(dailyFinanceCloseItems.id, itemId)).returning();
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: resolveVariance ? "finance.daily_close.variance_resolved" : "finance.daily_close.item_updated", entityType: "daily_finance_close_item", entityId: itemId, beforeData: { actualAmount: item.actualAmount, externalReference: item.externalReference, notes: item.notes, resolutionNotes: item.resolutionNotes }, afterData: { actualAmount: updated.actualAmount, externalReference: updated.externalReference, notes: updated.notes, resolutionNotes: updated.resolutionNotes, variance } });
+      return { item: dailyCloseItemView(updated) };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ item: result.item, message: result.item.state === "resolved" ? "Difference documented and resolved." : result.item.state === "matched" ? "Line reconciled." : "Reconciliation entry saved." });
+  } catch (error) {
+    console.error("Daily finance close item update failed", error);
+    return c.json({ error: "The reconciliation entry could not be saved." }, 503);
+  }
+});
+
+app.post("/admin/finance/daily-close/:id/close", async (c) => {
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const access = await staffAccess(c, "payments.manage");
+  if (!access.principal) return c.json({ error: "Sign in to close the business day." }, 401);
+  if (!access.allowed || !access.db) return c.json({ error: "You do not have permission to close daily finance." }, 403);
+  const closeId = c.req.param("id");
+  const body = await c.req.json().catch(() => null) as { closeNotes?: unknown } | null;
+  const closeNotes = typeof body?.closeNotes === "string" ? body.closeNotes.trim() : "";
+  if (!isUuid(closeId) || closeNotes.length > 3000) return c.json({ error: "Check the close record and notes." }, 400);
+  try {
+    const result = await access.db.transaction(async (tx) => {
+      const [close] = await tx.select().from(dailyFinanceCloses).where(eq(dailyFinanceCloses.id, closeId)).for("update").limit(1);
+      if (!close) return { error: "Daily close not found.", status: 404 as const };
+      if (close.status === "closed") return { close, alreadyClosed: true as const };
+      const rows = await tx.select().from(dailyFinanceCloseItems).where(eq(dailyFinanceCloseItems.closeId, closeId)).for("update");
+      const pending = rows.filter((item) => item.requiresActual && item.actualAmount === null);
+      const mismatched = rows.filter((item) => {
+        if (!item.requiresActual || item.actualAmount === null) return false;
+        const variance = Math.round((Number(item.actualAmount) - Number(item.expectedAmount)) * 100) / 100;
+        return Math.abs(variance) > 0.01 && !(item.resolvedBy && item.resolvedAt && item.resolutionNotes?.trim());
+      });
+      if (pending.length || mismatched.length) return { error: `Resolve every line before closing. ${pending.length} actual amount${pending.length === 1 ? " is" : "s are"} missing and ${mismatched.length} difference${mismatched.length === 1 ? " remains" : "s remain"} unresolved.`, status: 409 as const };
+      const now = new Date();
+      const [updated] = await tx.update(dailyFinanceCloses).set({ status: "closed", closeNotes: closeNotes || null, closedBy: access.principal!.userId, closedAt: now, updatedAt: now }).where(eq(dailyFinanceCloses.id, closeId)).returning();
+      await tx.insert(auditLogs).values({ actorUserId: access.principal!.userId, action: "finance.daily_close.closed", entityType: "daily_finance_close", entityId: closeId, beforeData: { status: close.status }, afterData: { status: "closed", businessDate: close.businessDate, itemCount: rows.length, closeNotes: closeNotes || null } });
+      return { close: updated, alreadyClosed: false as const };
+    });
+    if ("error" in result) return c.json({ error: result.error }, result.status);
+    return c.json({ close: result.close, message: result.alreadyClosed ? "This business day is already closed." : "Daily close completed. The reconciliation is now locked." });
+  } catch (error) {
+    console.error("Daily finance close finalization failed", error);
+    return c.json({ error: "The business day could not be closed." }, 503);
+  }
 });
 
 app.get("/admin/finance/analytics", async (c) => {

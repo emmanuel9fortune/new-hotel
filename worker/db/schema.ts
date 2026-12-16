@@ -683,6 +683,137 @@ export const auditLogs = pgTable("audit_logs", {
   createdAt: createdAt(),
 }, (table) => [index("audit_actor_time_idx").on(table.actorUserId, table.createdAt), index("audit_entity_time_idx").on(table.entityType, table.entityId, table.createdAt), index("audit_created_idx").on(table.createdAt)]);
 
+export const dailyFinanceCloses = pgTable("daily_finance_closes", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  businessDate: date("business_date").notNull().unique(),
+  status: varchar("status", { length: 16 }).notNull().default("open"),
+  closeNotes: text("close_notes"),
+  openedBy: uuid("opened_by").references(() => users.id, { onDelete: "set null" }),
+  closedBy: uuid("closed_by").references(() => users.id, { onDelete: "set null" }),
+  openedAt: timestamp("opened_at", { withTimezone: true }).notNull().defaultNow(),
+  closedAt: timestamp("closed_at", { withTimezone: true }),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (table) => [
+  index("daily_finance_closes_status_date_idx").on(table.status, table.businessDate),
+  check("daily_finance_closes_state_valid", sql`(${table.status} = 'open' AND ${table.closedAt} IS NULL) OR (${table.status} = 'closed' AND ${table.closedAt} IS NOT NULL)`),
+]);
+
+export const dailyFinanceCloseItems = pgTable("daily_finance_close_items", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  closeId: uuid("close_id").notNull().references(() => dailyFinanceCloses.id, { onDelete: "cascade" }),
+  itemKey: varchar("item_key", { length: 140 }).notNull(),
+  category: varchar("category", { length: 32 }).notNull(),
+  sourceCode: varchar("source_code", { length: 40 }).notNull().default(""),
+  label: varchar("label", { length: 180 }).notNull(),
+  currencyCode: char("currency_code", { length: 3 }).notNull(),
+  direction: varchar("direction", { length: 8 }).notNull(),
+  requiresActual: boolean("requires_actual").notNull().default(true),
+  recordCount: integer("record_count").notNull().default(0),
+  expectedAmount: numeric("expected_amount", { precision: 14, scale: 2 }).notNull(),
+  actualAmount: numeric("actual_amount", { precision: 14, scale: 2 }),
+  externalReference: varchar("external_reference", { length: 180 }),
+  notes: text("notes"),
+  resolutionNotes: text("resolution_notes"),
+  resolvedBy: uuid("resolved_by").references(() => users.id, { onDelete: "set null" }),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (table) => [
+  uniqueIndex("daily_finance_close_items_close_key_unique").on(table.closeId, table.itemKey),
+  index("daily_finance_close_items_close_category_idx").on(table.closeId, table.category, table.currencyCode),
+  check("daily_finance_close_items_category_valid", sql`${table.category} IN ('gateway_settlement','cash_bank_receipt','manual_refund','expense_payment','booking_total')`),
+  check("daily_finance_close_items_direction_valid", sql`${table.direction} IN ('inflow','outflow','info')`),
+  check("daily_finance_close_items_amounts_valid", sql`${table.recordCount} >= 0 AND ${table.expectedAmount} >= 0 AND (${table.actualAmount} IS NULL OR ${table.actualAmount} >= 0)`),
+  check("daily_finance_close_items_resolution_valid", sql`(${table.resolvedBy} IS NULL AND ${table.resolvedAt} IS NULL) OR (${table.resolvedBy} IS NOT NULL AND ${table.resolvedAt} IS NOT NULL AND NULLIF(btrim(${table.resolutionNotes}), '') IS NOT NULL)`),
+]);
+
+export const distributionConnections = pgTable("distribution_connections", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  providerCode: varchar("provider_code", { length: 48 }).notNull(),
+  environment: varchar("environment", { length: 16 }).notNull().default("test"),
+  status: varchar("status", { length: 20 }).notNull().default("draft"),
+  pmsCode: varchar("pms_code", { length: 120 }),
+  hotelCode: varchar("hotel_code", { length: 120 }),
+  restBaseUrl: text("rest_base_url"),
+  soapEndpoint: text("soap_endpoint"),
+  currencyCode: char("currency_code", { length: 3 }).notNull().default("NGN"),
+  pricingModel: varchar("pricing_model", { length: 8 }).notNull().default("PDP"),
+  credentialCiphertext: text("credential_ciphertext"),
+  credentialNonce: varchar("credential_nonce", { length: 64 }),
+  lastTestedAt: timestamp("last_tested_at", { withTimezone: true }),
+  lastTestStatus: varchar("last_test_status", { length: 16 }),
+  lastError: text("last_error"),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  updatedBy: uuid("updated_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [
+  uniqueIndex("distribution_connections_provider_environment_unique").on(table.providerCode, table.environment),
+  index("distribution_connections_status_provider_idx").on(table.status, table.providerCode),
+  check("distribution_connections_environment_valid", sql`${table.environment} IN ('test','production')`),
+  check("distribution_connections_status_valid", sql`${table.status} IN ('draft','pending_vendor','connected','paused','error')`),
+  check("distribution_connections_pricing_model_valid", sql`${table.pricingModel} IN ('PDP','OBP')`),
+  check("distribution_connections_credentials_pair_valid", sql`(${table.credentialCiphertext} IS NULL AND ${table.credentialNonce} IS NULL) OR (${table.credentialCiphertext} IS NOT NULL AND ${table.credentialNonce} IS NOT NULL)`),
+]);
+
+export const distributionChannelAccounts = pgTable("distribution_channel_accounts", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  connectionId: uuid("connection_id").notNull().references(() => distributionConnections.id, { onDelete: "cascade" }),
+  channelCode: varchar("channel_code", { length: 40 }).notNull(),
+  displayName: varchar("display_name", { length: 100 }).notNull(),
+  externalPropertyId: varchar("external_property_id", { length: 160 }),
+  setupStatus: varchar("setup_status", { length: 20 }).notNull().default("not_started"),
+  notes: text("notes"),
+  lastSyncAt: timestamp("last_sync_at", { withTimezone: true }),
+  lastSyncStatus: varchar("last_sync_status", { length: 16 }),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  updatedBy: uuid("updated_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [
+  uniqueIndex("distribution_channel_accounts_connection_channel_unique").on(table.connectionId, table.channelCode),
+  index("distribution_channel_accounts_connection_status_idx").on(table.connectionId, table.setupStatus),
+  check("distribution_channel_accounts_status_valid", sql`${table.setupStatus} IN ('not_started','pending_external','ready','paused','error')`),
+]);
+
+export const distributionRoomMappings = pgTable("distribution_room_mappings", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  connectionId: uuid("connection_id").notNull().references(() => distributionConnections.id, { onDelete: "cascade" }),
+  externalRoomTypeCode: varchar("external_room_type_code", { length: 120 }).notNull(),
+  externalRatePlanCode: varchar("external_rate_plan_code", { length: 120 }).notNull().default(""),
+  externalRoomTypeName: varchar("external_room_type_name", { length: 160 }).notNull().default(""),
+  externalRatePlanName: varchar("external_rate_plan_name", { length: 160 }).notNull().default(""),
+  roomTypeId: uuid("room_type_id").references(() => roomTypes.id, { onDelete: "restrict" }),
+  ratePlanId: uuid("rate_plan_id").references(() => ratePlans.id, { onDelete: "restrict" }),
+  isActive: boolean("is_active").notNull().default(true),
+  lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
+  createdAt: createdAt(), updatedAt: updatedAt(),
+}, (table) => [
+  uniqueIndex("distribution_room_mappings_external_unique").on(table.connectionId, table.externalRoomTypeCode, table.externalRatePlanCode),
+  uniqueIndex("distribution_room_mappings_internal_unique").on(table.connectionId, table.roomTypeId, table.ratePlanId),
+  index("distribution_room_mappings_connection_idx").on(table.connectionId, table.isActive),
+  check("distribution_room_mappings_internal_pair_valid", sql`(${table.roomTypeId} IS NULL AND ${table.ratePlanId} IS NULL) OR (${table.roomTypeId} IS NOT NULL AND ${table.ratePlanId} IS NOT NULL)`),
+]);
+
+export const distributionSyncEvents = pgTable("distribution_sync_events", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  connectionId: uuid("connection_id").notNull().references(() => distributionConnections.id, { onDelete: "cascade" }),
+  channelAccountId: uuid("channel_account_id").references(() => distributionChannelAccounts.id, { onDelete: "set null" }),
+  direction: varchar("direction", { length: 8 }).notNull(),
+  eventType: varchar("event_type", { length: 48 }).notNull(),
+  status: varchar("status", { length: 16 }).notNull(),
+  externalReference: varchar("external_reference", { length: 180 }),
+  traceToken: varchar("trace_token", { length: 80 }),
+  httpStatus: smallint("http_status"),
+  summary: varchar("summary", { length: 500 }).notNull(),
+  details: jsonb("details").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: createdAt(),
+}, (table) => [
+  index("distribution_sync_events_connection_time_idx").on(table.connectionId, table.createdAt),
+  index("distribution_sync_events_status_time_idx").on(table.status, table.createdAt),
+  check("distribution_sync_events_direction_valid", sql`${table.direction} IN ('inbound','outbound')`),
+  check("distribution_sync_events_status_valid", sql`${table.status} IN ('succeeded','failed','ignored','pending')`),
+]);
+
 export const bookingCancellations = pgTable("booking_cancellations", {
   id: uuid("id").defaultRandom().primaryKey(),
   bookingId: uuid("booking_id").notNull().references(() => bookings.id, { onDelete: "restrict" }),

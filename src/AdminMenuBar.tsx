@@ -9,6 +9,7 @@ const links: Array<{ label:string; href:string; permissions:string[] }> = [
   { label:"Reservations", href:"/admin/bookings/", permissions:["bookings.read"] },
   { label:"Guests", href:"/admin/guests/", permissions:["guests.read"] },
   { label:"Finance", href:"/admin/finance/", permissions:["payments.read"] },
+  { label:"Daily close", href:"/admin/finance/daily-close/", permissions:["payments.manage"] },
   { label:"Guest billing", href:"/admin/folios/", permissions:["folios.read"] },
   { label:"Service bills", href:"/admin/service-sales/", permissions:["service_sales.read"] },
   { label:"Service catalog & stock", href:"/admin/service-catalog/", permissions:["service_catalog.read"] },

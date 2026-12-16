@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import AdminApp from "./AdminApp";
 import { applyPublicSiteSettings, applySiteAppearance, type RuntimeAppearance, siteConfig } from "./config";
 import { paymentProviderBrand } from "./paymentProviderBrand";
+import { printBill } from "./printBill";
 import "./topbar-social-icons.css";
 
 type Room = {
@@ -22,6 +23,7 @@ type SavedStaySearch = { checkIn: string; checkOut: string; adults: string; chil
 type StayGuest = { name: string; email: string; phone: string };
 type PendingCheckoutAttempt = { providerCode: string; paymentReference: string };
 type PublicHotelMedia = { id: string; mediaType: "hero" | "gallery"; url: string; altText: string; sortOrder: number };
+type CheckoutReceipt = { bookingReference:string; guestName:string; email:string; phone:string; currencyCode:string; roomSubtotal:string; discountTotal:string; taxTotal:string; additionalChargesTotal:string; grandTotal:string; createdAt:string; payment:{paymentReference:string;amount:string;currencyCode:string;providerCode:string|null;status:string;receivedAt:string|null}; rooms:Array<{bookingReference:string;guestName:string;email:string;phone:string;roomTypeName:string;checkIn:string;checkOut:string;adultCount:number;childCount:number;roomNumber:string|null;currencyCode:string;roomSubtotal:string;discountTotal:string;taxTotal:string;additionalChargesTotal:string;grandTotal:string;priceLines:Array<{description:string;quantity:string;unitAmount:string;lineTotal:string;currencyCode:string}>}> };
 const staySearchStorageKey = "regal-empire-stay-search-v1";
 const stayCartStorageKey = "regal-empire-stay-cart-v1";
 const pendingCheckoutStorageKey = "regal-empire-pending-checkout-v1";
@@ -533,6 +535,7 @@ function CheckoutLandingPage() {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmedReference, setConfirmedReference] = useState("");
+  const [confirmedReceipt, setConfirmedReceipt] = useState<CheckoutReceipt | null>(null);
   const [paymentReviewRequired, setPaymentReviewRequired] = useState(false);
   const [verificationAttempt, setVerificationAttempt] = useState(0);
   const [verificationPending, setVerificationPending] = useState(false);
@@ -583,13 +586,14 @@ function CheckoutLandingPage() {
     setMessage(abandonPayment ? "Cancelling this checkout and releasing its room hold…" : "Verifying your payment securely…");
     fetch(`${siteConfig.apiBaseUrl}/checkout/verify`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ providerCode: gateway, paymentReference, providerReference, abandon: abandonPayment }), signal: AbortSignal.timeout(20_000) })
       .then(async (response) => {
-        const result = await response.json() as { status?: string; bookingReference?: string; message?: string; error?: string };
+        const result = await response.json() as { status?: string; bookingReference?: string; receipt?: CheckoutReceipt | null; message?: string; error?: string };
         if (!response.ok) throw new Error(result.error ?? "Payment status could not be verified.");
         if (result.status === "confirmed") {
           setVerificationPending(false);
           setPaymentReviewRequired(false);
           window.history.replaceState(null, "", window.location.pathname);
           setConfirmedReference(result.bookingReference ?? "");
+          setConfirmedReceipt(result.receipt ?? null);
           setMessage(result.message ?? "Payment received. Your reservation is confirmed.");
           localStorage.removeItem(stayCartStorageKey);
           sessionStorage.removeItem(pendingCheckoutStorageKey);
@@ -686,7 +690,7 @@ function CheckoutLandingPage() {
   }
 
   return <section className="checkout-page">
-    {confirmedReference && <div className="checkout-confirmed-banner"><span>✓</span><div><b>Reservation confirmed</b><small>Reference {confirmedReference}</small></div><a href="/">RETURN TO HOTEL</a></div>}
+    {confirmedReference && <div className="checkout-confirmed-banner"><span>✓</span><div><b>Reservation confirmed</b><small>Reference {confirmedReference}</small></div>{confirmedReceipt&&<button type="button" onClick={()=>printBill({hotelName:siteConfig.hotel.name,hotelAddress:siteConfig.hotel.address,hotelPhone:siteConfig.hotel.primaryPhoneDisplay,hotelEmail:siteConfig.hotel.email,title:"Room booking receipt",reference:confirmedReceipt.bookingReference,issuedAt:confirmedReceipt.payment.receivedAt??confirmedReceipt.createdAt,guestName:confirmedReceipt.guestName,guestEmail:confirmedReceipt.email,guestPhone:confirmedReceipt.phone,status:"Paid · reservation confirmed",paymentMethod:confirmedReceipt.payment.providerCode, currencyCode:confirmedReceipt.currencyCode,lines:confirmedReceipt.rooms.flatMap(room=>room.priceLines.length?room.priceLines.map((line,index)=>({description:`${room.roomTypeName} · ${line.description}${index===0?` · ${room.checkIn} to ${room.checkOut}${room.roomNumber?` · Room ${room.roomNumber}`:""} · ${room.adultCount} adults, ${room.childCount} children · Traveling guest: ${room.guestName}`:""}`,quantity:line.quantity,unitAmount:line.unitAmount,amount:line.lineTotal})): [{description:`${room.roomTypeName} · ${room.checkIn} to ${room.checkOut}${room.roomNumber?` · Room ${room.roomNumber}`:""} · Traveling guest: ${room.guestName}`,quantity:"1",unitAmount:room.grandTotal,amount:room.grandTotal}]),totals:[{label:"Room subtotal",amount:confirmedReceipt.roomSubtotal},{label:"Discount",amount:confirmedReceipt.discountTotal,negative:true},{label:"Tax",amount:confirmedReceipt.taxTotal},{label:"Additional charges",amount:confirmedReceipt.additionalChargesTotal},{label:"Total paid",amount:confirmedReceipt.payment.amount,emphasize:true}],note:`Payment reference ${confirmedReceipt.payment.paymentReference}. This receipt is issued after successful payment verification.`})}>PRINT RECEIPT</button>}<a href="/">RETURN TO HOTEL</a></div>}
     <div className="checkout-page-top"><a href="/rooms/" className="checkout-back-link">← CONTINUE BROWSING ROOMS</a><span>01 <i /> 02 <i /> 03</span></div>
     <header className="checkout-page-heading"><p className="section-kicker">YOUR STAY · SECURE CHECKOUT</p><h1>Complete your<br /><em>Regal stay.</em></h1><p>Every room keeps its own travelers, guest contact, and visiting dates together. You can return to the room list to add another room type; a room type can only appear once in your cart.</p></header>
     <div className="checkout-page-layout">
