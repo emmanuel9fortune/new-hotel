@@ -8,5 +8,5 @@
   "assets": { "not_found_handling": "single-page-application", "binding": "ASSETS" },
   "r2_buckets": [{ "binding": "MEDIA_BUCKET", "bucket_name": "regal-empire-media" }],
   "observability": { "enabled": true },
-  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" }]
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "31960269c2cc4ca5a65ca537ad4d9f43" }]
 }
