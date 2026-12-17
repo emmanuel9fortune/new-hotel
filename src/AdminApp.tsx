@@ -11,7 +11,7 @@ import AdminFinance from "./AdminFinance";
 import AdminDailyClose from "./AdminDailyClose";
 import AdminExpenses from "./AdminExpenses";
 import AdminMenuBar from "./AdminMenuBar";
-import AdminStaffAccess, { AdminInviteAccept } from "./AdminStaffAccess";
+import AdminStaffAccess, { AdminInviteAccept, AdminPasswordRecovery } from "./AdminStaffAccess";
 import AdminStaffActivity from "./AdminStaffActivity";
 import AdminSecurity from "./AdminSecurity";
 import AdminFolios from "./AdminFolios";
@@ -154,6 +154,7 @@ export default function AdminApp() {
   }
 
   if (window.location.pathname.startsWith("/admin/accept-invite")) return <AdminInviteAccept />;
+  if (window.location.pathname.startsWith("/admin/reset-password")) return <AdminPasswordRecovery />;
 
   if (loading) return <main className="admin-loading"><span className="admin-spinner" />Loading secure staff portal</main>;
 

@@ -44,6 +44,37 @@ export function AdminInviteAccept() {
   </form><GuideCenter audience="staff" /></main>;
 }
 
+export function AdminPasswordRecovery() {
+  const [token] = useState(() => new URLSearchParams(window.location.search).get("token") ?? "");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [show, setShow] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [done, setDone] = useState(false);
+  useEffect(() => { if (token) window.history.replaceState({}, "", "/admin/reset-password"); }, [token]);
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setMessage("");
+    if (password.length < 12) return setMessage("Use at least 12 characters for your password.");
+    if (password !== confirm) return setMessage("The passwords do not match.");
+    setBusy(true);
+    try {
+      const result = await request("/auth/reset-password", { method: "POST", body: JSON.stringify({ token, password }) });
+      setMessage(String(result.message ?? "Password reset complete.")); setDone(true);
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Password recovery could not be completed."); }
+    finally { setBusy(false); }
+  }
+  return <main className="admin-invite-page"><form className="admin-invite-card" onSubmit={(event) => void submit(event)}>
+    <a className="admin-invite-brand" href="/">REGAL EMPIRE <small>STAFF PORTAL</small></a>
+    <p className="admin-eyebrow">SUPER ADMIN RECOVERY</p><h1>{done ? "Password updated." : "Set a new password."}</h1>
+    <p className="admin-invite-intro">{done ? "Your active sessions have been signed out. Return to staff sign in and use the new password." : "Choose a new password for your Super Admin account. This one-time link can only be used once."}</p>
+    {!done && <><label htmlFor="recovery-password">NEW PASSWORD</label><div className="admin-invite-password"><input id="recovery-password" type={show ? "text" : "password"} autoComplete="new-password" minLength={12} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} required /><button type="button" onClick={() => setShow((value) => !value)}>{show ? "Hide" : "Show"}</button></div><label htmlFor="recovery-confirm">CONFIRM NEW PASSWORD</label><input id="recovery-confirm" type={show ? "text" : "password"} autoComplete="new-password" maxLength={128} value={confirm} onChange={(event) => setConfirm(event.target.value)} required /><button className="admin-access-primary" type="submit" disabled={busy || !token}>{busy ? "UPDATING…" : "RESET PASSWORD"}<span>↗</span></button></>}
+    {message && <p className={`admin-access-message${done ? " is-success" : ""}`} role="status">{message}</p>}
+    {done && <a className="admin-access-primary admin-invite-signin" href="/admin/">GO TO STAFF SIGN IN <span>↗</span></a>}
+    {!token && <p className="admin-access-message" role="alert">This recovery link is missing or invalid. Generate a new link from your local project.</p>}
+  </form></main>;
+}
+
 export default function AdminStaffAccess({ user, onSignOut }: { user: { firstName:string; lastName:string; email:string; isSuperAdministrator:boolean; roles:string[]; permissions:string[] }; onSignOut:()=>void }) {
   const [data, setData] = useState<AccessData | null>(null);
   const [loading, setLoading] = useState(true);

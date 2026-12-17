@@ -675,6 +675,42 @@ app.post("/auth/accept-invite", async (c) => {
   }
 });
 
+app.post("/auth/reset-password", async (c) => {
+  noStore(c);
+  if (!sameOriginRequest(c)) return c.json({ error: "Request origin is not allowed." }, 403);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const token = typeof body?.token === "string" ? body.token : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+  if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) return c.json({ error: "This password recovery link is invalid or has expired." }, 400);
+  if (password.length < 12 || password.length > 128 || new TextEncoder().encode(password).length > 1024) return c.json({ error: "Choose a password between 12 and 128 characters." }, 400);
+  try {
+    const db = getDb(c.env.HYPERDRIVE.connectionString);
+    const passwordHash = await hashPassword(password);
+    const outcome = await db.transaction(async (tx) => {
+      const [reset] = await tx.select({ id: passwordResetTokens.id, userId: passwordResetTokens.userId })
+        .from(passwordResetTokens)
+        .where(and(eq(passwordResetTokens.tokenHash, await hashOpaqueToken(token)), isNull(passwordResetTokens.usedAt), gt(passwordResetTokens.expiresAt, new Date())))
+        .for("update").limit(1);
+      if (!reset) return { error: "This password recovery link is invalid or has expired." };
+      const [admin] = await tx.select({ userId: users.id, accountStatus: users.accountStatus })
+        .from(users).innerJoin(staff, eq(staff.userId, users.id)).innerJoin(superAdministrator, eq(superAdministrator.staffId, staff.id))
+        .where(eq(users.id, reset.userId)).for("update").limit(1);
+      if (!admin || admin.accountStatus !== "active") return { error: "This Super Admin account is unavailable. Contact your database administrator." };
+      const now = new Date();
+      await tx.update(passwordResetTokens).set({ usedAt: now }).where(and(eq(passwordResetTokens.userId, reset.userId), isNull(passwordResetTokens.usedAt)));
+      await tx.update(users).set({ passwordHash, passwordChangedAt: now, failedLoginCount: 0, lockedUntil: null, updatedAt: now }).where(eq(users.id, reset.userId));
+      await tx.update(authSessions).set({ revokedAt: now }).where(and(eq(authSessions.userId, reset.userId), isNull(authSessions.revokedAt)));
+      await tx.insert(auditLogs).values({ actorUserId: reset.userId, action: "staff.password.recovered", entityType: "staff_account", entityId: reset.userId, afterData: { allSessionsRevoked: true } });
+      return { ok: true };
+    });
+    if ("error" in outcome) return c.json({ error: outcome.error }, 400);
+    return c.json({ message: "Password reset complete. Sign in with your new password." });
+  } catch (error) {
+    console.error("Super Admin password recovery failed", error);
+    return c.json({ error: "Password recovery could not be completed. Please generate a new recovery link." }, 503);
+  }
+});
+
 app.get("/admin/access", async (c) => {
   noStore(c);
   const access = await staffAccess(c, "staff.manage");
