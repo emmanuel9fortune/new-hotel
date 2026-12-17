@@ -1,6 +1,8 @@
-const PASSWORD_HASH_ITERATIONS = 600_000;
+// Cloudflare's production workerd runtime rejects PBKDF2 above 100,000 rounds.
+// Keep creation and verification within that production limit (wrangler dev may not enforce it).
+const PASSWORD_HASH_ITERATIONS = 100_000;
 const PASSWORD_HASH_BYTES = 32;
-const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$600000$4bBcn7ZQN9VB4pJdxWv8pw$a35C39pzolvLzE1WkaW3ynQ-HAVFlzueL0XzW6fxRRg";
+const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$100000$4bBcn7ZQN9VB4pJdxWv8pw$a35C39pzolvLzE1WkaW3ynQ-HAVFlzueL0XzW6fxRRg";
 
 function encodeBase64Url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
@@ -33,7 +35,7 @@ export async function hashPassword(password: string): Promise<string> {
 export async function verifyPassword(password: string, encodedHash: string): Promise<boolean> {
   const [algorithm, iterationText, saltText, expectedText, extra] = encodedHash.split("$");
   const iterations = Number(iterationText);
-  if (algorithm !== "pbkdf2-sha256" || extra !== undefined || !Number.isInteger(iterations) || iterations < 100_000 || iterations > 2_000_000) return false;
+  if (algorithm !== "pbkdf2-sha256" || extra !== undefined || !Number.isInteger(iterations) || iterations < 10_000 || iterations > PASSWORD_HASH_ITERATIONS) return false;
   try {
     const salt = decodeBase64Url(saltText);
     const expected = decodeBase64Url(expectedText);
