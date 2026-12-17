@@ -692,10 +692,13 @@ app.post("/auth/reset-password", async (c) => {
         .where(and(eq(passwordResetTokens.tokenHash, await hashOpaqueToken(token)), isNull(passwordResetTokens.usedAt), gt(passwordResetTokens.expiresAt, new Date())))
         .for("update").limit(1);
       if (!reset) return { error: "This password recovery link is invalid or has expired." };
-      const [admin] = await tx.select({ userId: users.id, accountStatus: users.accountStatus })
-        .from(users).innerJoin(staff, eq(staff.userId, users.id)).innerJoin(superAdministrator, eq(superAdministrator.staffId, staff.id))
-        .where(eq(users.id, reset.userId)).for("update").limit(1);
-      if (!admin || admin.accountStatus !== "active") return { error: "This Super Admin account is unavailable. Contact your database administrator." };
+      const [account] = await tx.select({ id: users.id, accountStatus: users.accountStatus })
+        .from(users).where(eq(users.id, reset.userId)).for("update").limit(1);
+      if (!account || account.accountStatus !== "active") return { error: "This Super Admin account is unavailable. Contact your database administrator." };
+      const [admin] = await tx.select({ staffId: superAdministrator.staffId })
+        .from(superAdministrator).innerJoin(staff, eq(superAdministrator.staffId, staff.id))
+        .where(and(eq(superAdministrator.slot, 1), eq(staff.userId, reset.userId))).limit(1);
+      if (!admin) return { error: "This recovery link is not for the Super Admin account." };
       const now = new Date();
       await tx.update(passwordResetTokens).set({ usedAt: now }).where(and(eq(passwordResetTokens.userId, reset.userId), isNull(passwordResetTokens.usedAt)));
       await tx.update(users).set({ passwordHash, passwordChangedAt: now, failedLoginCount: 0, lockedUntil: null, updatedAt: now }).where(eq(users.id, reset.userId));

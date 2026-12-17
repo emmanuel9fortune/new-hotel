@@ -52,7 +52,6 @@ export function AdminPasswordRecovery() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [done, setDone] = useState(false);
-  useEffect(() => { if (token) window.history.replaceState({}, "", "/admin/reset-password"); }, [token]);
   async function submit(event: FormEvent) {
     event.preventDefault(); setMessage("");
     if (password.length < 12) return setMessage("Use at least 12 characters for your password.");
