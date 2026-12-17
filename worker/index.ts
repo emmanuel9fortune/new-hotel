@@ -684,15 +684,18 @@ app.post("/auth/reset-password", async (c) => {
   const password = typeof body?.password === "string" ? body.password : "";
   if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) return c.json({ error: "This password recovery link is invalid or has expired." }, 400);
   if (password.length < 12 || password.length > 128 || new TextEncoder().encode(password).length > 1024) return c.json({ error: "Choose a password between 12 and 128 characters." }, 400);
+  let recoveryStage = "prepare-password";
   try {
     const db = getDb(c.env.HYPERDRIVE.connectionString);
     const passwordHash = await hashPassword(password);
+    recoveryStage = "lock-token";
     const outcome = await db.transaction(async (tx) => {
       const [reset] = await tx.select({ id: passwordResetTokens.id, userId: passwordResetTokens.userId })
         .from(passwordResetTokens)
         .where(and(eq(passwordResetTokens.tokenHash, await hashOpaqueToken(token)), isNull(passwordResetTokens.usedAt), gt(passwordResetTokens.expiresAt, new Date())))
         .for("update").limit(1);
       if (!reset) return { error: "This password recovery link is invalid or has expired." };
+      recoveryStage = "lock-account";
       const [account] = await tx.select({ id: users.id, accountStatus: users.accountStatus })
         .from(users).where(eq(users.id, reset.userId)).for("update").limit(1);
       if (!account || account.accountStatus !== "active") return { error: "This Super Admin account is unavailable. Contact your database administrator." };
@@ -701,17 +704,23 @@ app.post("/auth/reset-password", async (c) => {
         .where(and(eq(superAdministrator.slot, 1), eq(staff.userId, reset.userId))).limit(1);
       if (!admin) return { error: "This recovery link is not for the Super Admin account." };
       const now = new Date();
+      recoveryStage = "consume-token";
       await tx.update(passwordResetTokens).set({ usedAt: now }).where(and(eq(passwordResetTokens.userId, reset.userId), isNull(passwordResetTokens.usedAt)));
+      recoveryStage = "update-account";
       await tx.update(users).set({ passwordHash, passwordChangedAt: now, failedLoginCount: 0, lockedUntil: null, updatedAt: now }).where(eq(users.id, reset.userId));
+      recoveryStage = "revoke-sessions";
       await tx.update(authSessions).set({ revokedAt: now }).where(and(eq(authSessions.userId, reset.userId), isNull(authSessions.revokedAt)));
+      recoveryStage = "write-audit";
       await tx.insert(auditLogs).values({ actorUserId: reset.userId, action: "staff.password.recovered", entityType: "staff_account", entityId: reset.userId, afterData: { allSessionsRevoked: true } });
       return { ok: true };
     });
     if ("error" in outcome) return c.json({ error: outcome.error }, 400);
     return c.json({ message: "Password reset complete. Sign in with your new password." });
   } catch (error) {
-    console.error("Super Admin password recovery failed", error);
-    return c.json({ error: "Password recovery could not be completed. Please generate a new recovery link." }, 503);
+    const code = (error as { code?: unknown; cause?: { code?: unknown } } | null)?.code ?? (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+    const safeCode = typeof code === "string" && /^[A-Z0-9_]{1,20}$/.test(code) ? code : "UNCLASSIFIED";
+    console.error("Super Admin password recovery failed", { recoveryStage, safeCode, errorName: error instanceof Error ? error.name : "UnknownError" });
+    return c.json({ error: "Password recovery could not be completed.", recoveryStage, diagnosticCode: safeCode }, 503);
   }
 });
 
