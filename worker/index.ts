@@ -515,7 +515,8 @@ app.post("/auth/login", async (c) => {
 
   const db = getDb(c.env.HYPERDRIVE.connectionString);
   try {
-    const [user] = await db.select().from(users).where(eq(users.emailNormalized, email)).limit(1);
+    // Credential reads must bypass any Hyperdrive SELECT cache after password resets.
+    const [user] = await db.select().from(users).where(eq(users.emailNormalized, email)).for("update").limit(1);
     const validPassword = await verifyPasswordOrDummy(password, user?.passwordHash);
     const currentlyLocked = Boolean(user?.lockedUntil && user.lockedUntil.getTime() > Date.now());
     if (!user) return c.json({ field: "email", error: "No staff account uses this email address." }, 401);
