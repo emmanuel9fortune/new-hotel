@@ -65,7 +65,8 @@ if (password.length < 12 || password.length > 128 || new TextEncoder().encode(pa
 }
 
 const salt = randomBytes(16);
-const passwordHash = `pbkdf2-sha256$600000$${salt.toString("base64url")}$${pbkdf2Sync(password, salt, 600_000, 32, "sha256").toString("base64url")}`;
+// Keep password hashes within Cloudflare Workers' production PBKDF2 limit.
+const passwordHash = `pbkdf2-sha256$100000$${salt.toString("base64url")}$${pbkdf2Sync(password, salt, 100_000, 32, "sha256").toString("base64url")}`;
 const db = postgres(connectionString, { max: 1, fetch_types: false, onnotice: () => {} });
 try {
   await db.begin(async (tx) => {
